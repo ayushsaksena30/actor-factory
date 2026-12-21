@@ -44,6 +44,12 @@ SANDBOX_TIMEOUT_S: Final = 60.0
 TRACEBACK_MAX_LINES: Final = 40
 """Keeps RepairFeedback compact (assertion + last frames)."""
 
+# --- Guardrails ---------------------------------------------------------------
+
+ALLOW_PYTEST_CONFIG_PATCHES: Final = False
+"""If False, a patch touching pytest configuration (conftest.py, pytest.ini, ...)
+is rejected: it could change what the frozen tests mean."""
+
 # --- Input ingestion caps (LLD §5) --------------------------------------------
 # These guard against accidentally ingesting a huge repo or log. They are not
 # yet sized against TOKEN_BUDGET: 2 MB of code is far more than 200k tokens.

@@ -255,6 +255,7 @@ class RunConfig(JsonRecord):
     max_files: int = config.MAX_FILES
     max_file_bytes: int = config.MAX_FILE_BYTES
     max_total_bytes: int = config.MAX_TOTAL_BYTES
+    allow_pytest_config_patches: bool = config.ALLOW_PYTEST_CONFIG_PATCHES
 
     def __post_init__(self) -> None:
         if not self.model_id.strip():
@@ -470,3 +471,9 @@ class RunReport(JsonRecord):
     halt_reason: str | None = None
     error: str | None = None               # actor/infra error; such runs are re-run, not scored
     oscillations_observed: int = 0         # baseline only: repeated hashes found after the run
+
+    @property
+    def is_scored(self) -> bool:
+        """False for errored runs: their `outcome` is only a placeholder, so
+        repeat them and leave them out of every metric."""
+        return self.error is None
