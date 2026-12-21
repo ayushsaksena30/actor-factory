@@ -16,20 +16,23 @@ import pytest
 
 from actor_factory.actors import (
     BuilderActor, ClaudeCodeCLIClient, FakeLLMClient, LLMClient, LLMError, LLMResponse,
-    LLMTimeout, LogicCheckerActor, PlannerActor, RoleOutputError, TesterActor, signatures_only,
+    LLMTimeout, LogicCheckerActor, PlannerActor, RoleOutputError, TesterActor, gate_verdict,
+    signatures_only,
 )
 from actor_factory.inputs import load_task
 from actor_factory.sandbox import temporary_workspace
 from actor_factory.schemas import (
-    CheckerVerdict, ContextBundle, FileChange, HoldoutResult, MessageRecord, RepairFeedback,
-    ResourceUsage, Route, RunConfig, RunOutcome, RunReport, SpecSource, TaskInput, TestRunResult,
-    Verdict, VerdictTarget,
+    CheckerVerdict, ContextBundle, FileChange, HoldoutResult, MessageRecord, PatchArtifact,
+    RepairFeedback, ResourceUsage, Route, RunConfig, RunOutcome, RunReport, SpecSource,
+    StructuredSpec, TaskInput, TestRunResult, TestSuiteArtifact, Verdict, VerdictTarget,
+    VerificationBundle,
 )
 from actor_factory.supervisor import (
     GuardrailPolicy, MessageLog, SupervisorController, ast_sha256, classify_outcome,
     decide_next, tests_passed as run_passed,
 )
 from actor_factory.supervisor.collection import add_missing_names
+from actor_factory.supervisor.routing import set_aside_tests
 
 GOOD = "def add(a, b):\n    return a + b\n"
 BAD = "def add(a, b):\n    return a - b  # SECRET_BUILDER_MARK\n"
@@ -42,7 +45,7 @@ PLAN = {
 TESTS = {"test_code": SUITE, "rationale": "Covers R1."}
 PASS = {"verdict": "PASS", "target": "none", "reason": "The code meets R1."}
 FAIL_CODE = {"verdict": "FAIL", "target": "code", "reason": "R1 is violated."}
-FAIL_TESTS = {"verdict": "FAIL", "target": "tests", "reason": "test_add asserts unstated behaviour."}
+FAIL_TESTS = {"verdict": "FAIL", "target": "tests", "reason": "test_add contradicts R1."}
 TASK = TaskInput(task_id="add", spec_text="Add add(a, b).", spec_source=SpecSource.INLINE)
 
 
@@ -149,8 +152,8 @@ def test_cli_failures_raise_llm_error(cli, reply, message) -> None:
 
 
 def test_cli_timeout(cli) -> None:
-    cli[0](raises=subprocess.TimeoutExpired("claude", 120))
-    with pytest.raises(LLMTimeout, match="builder: claude exceeded 120s"):
+    cli[0](raises=subprocess.TimeoutExpired("claude", 300))
+    with pytest.raises(LLMTimeout, match="builder: claude exceeded 300s"):
         ClaudeCodeCLIClient().complete("s", "u", role="builder")
 
 
@@ -159,6 +162,15 @@ def test_clients_satisfy_the_protocol() -> None:
 
 
 # --- role actors -------------------------------------------------------------------
+
+
+def bundle(run: TestRunResult | None = None, **spec) -> VerificationBundle:
+    return VerificationBundle(
+        spec=StructuredSpec.from_dict({**PLAN, "task_id": "add", "interface": {
+            **PLAN["interface"], "provided": False}, **spec}),
+        patch=PatchArtifact(1, (FileChange("calc.py", GOOD), FileChange("old.py", None)), "BUILDER_WHY", "HASH"),
+        tests=TestSuiteArtifact("tests/test_generated.py", SUITE, "TESTER_WHY", frozen=True),
+        run=run or result(), builder_rationale="BUILDER_WHY", tester_rationale="TESTER_WHY")
 
 
 def test_planner_returns_a_spec_whose_contract_has_no_bodies(ask) -> None:
@@ -214,12 +226,258 @@ def test_tester_accepts_only_a_spec() -> None:
     ({"verdict": "MAYBE", "target": "code", "reason": "x"}, "invalid CheckerVerdict"),
 ])
 def test_bad_model_output_is_raised_through_the_future(ask, reply, message) -> None:
-    class AnyBundle:
-        def to_json(self) -> str:
-            return "{}"
-
     with pytest.raises(RoleOutputError, match=message):
-        ask(LogicCheckerActor, script(checker=[reply]), "check", AnyBundle())
+        ask(LogicCheckerActor, script(checker=[reply]), "check", bundle())
+
+
+def test_spec_lists_where_existing_names_live_without_any_implementation(ask, tmp_path) -> None:
+    src = tmp_path / "proj"
+    (src / "pkg").mkdir(parents=True)
+    (src / "tests").mkdir()
+    (src / "calc.py").write_text(BAD)
+    (src / "pkg" / "util.py").write_text(
+        'LIMIT = 987\n_HIDDEN = 1\nN: int = 5\ndef f(a, b="SECRET", *c, d, e=2, **g):\n    "SECRET"\n    return 1\n'
+        "def _private(): ...\nclass K:\n    x = 3\n    def __init__(self, n): self.n = n\n"
+        "    async def go(self): ...\n    def _in(self): ...\n")
+    (src / "tests" / "test_x.py").write_text("def test_x(): ...\n")
+    (src / "broken.py").write_text("def (")
+    llm = script()
+    spec = ask(PlannerActor, llm, "plan", load_task(spec_inline="s", inputs=[src])).value
+    assert spec.modules == (
+        "pkg/util.py: LIMIT; N; f(a, b=..., *c, d, e=..., **g); class K[__init__(self, n), go(self)]",)
+    ask(TesterActor, llm, "generate_tests", spec)
+    prompt = llm.calls_for("tester")[0].user
+    assert "pkg/util.py: LIMIT" in prompt and "SECRET" not in prompt and "987" not in prompt
+
+
+# --- Logic Checker: verdict gate and prompt ------------------------------------------
+
+DOCPATCH = ("R1's bad-path rule, read with the spec's stated assumption that a stray '~' raises "
+            "PatchError, is broken; validate with the regex `~(?![01])` instead.")
+
+
+@pytest.mark.parametrize("reason, stands", [
+    ("R1 is violated: add(1, 2) returns -1.", True),
+    ("The code breaks R9 and R1.", True),
+    ("It breaks the interface: add takes three arguments.", True),
+    ("The signature of add was changed.", True),
+    (DOCPATCH, False),                                   # a real verdict that cost a round
+    ("R1 fails for None, which is unspecified.", False),
+    ("The regex should be anchored.", False),
+    ("Variable names are unclear.", False),
+    ("R9 is violated.", False),                          # no such requirement
+    ("R11 is violated.", False),                         # not R1
+])
+def test_fail_code_on_passing_tests_needs_a_stated_rule(ask, reason, stands) -> None:
+    reply = {"verdict": "FAIL", "target": "code", "reason": reason}
+    verdict = ask(LogicCheckerActor, script(checker=[reply]), "check", bundle()).value
+    if stands:
+        assert verdict == CheckerVerdict(Verdict.FAIL, VerdictTarget.CODE, reason)
+    else:
+        assert verdict.verdict is Verdict.PASS and verdict.target is None
+        assert verdict.reason.startswith("Finding not blocking") and reason in verdict.reason
+
+
+@pytest.mark.parametrize("run", [result(exit_code=1, passed=0, failed=1), result(passed=0)])
+def test_gate_never_overrides_a_verdict_when_tests_did_not_pass(run) -> None:
+    verdict = CheckerVerdict(Verdict.FAIL, VerdictTarget.CODE, "Style.")
+    assert gate_verdict(verdict, bundle().spec, run) is verdict
+
+
+@pytest.mark.parametrize("run", [result(), result(exit_code=1, passed=0, failed=1)])
+def test_gate_keeps_a_pass_and_grounded_blame(run) -> None:
+    for verdict in (CheckerVerdict(Verdict.PASS, None, "Fine."),
+                    CheckerVerdict(Verdict.FAIL, VerdictTarget.TESTS, "test_add assumes 4, but R1 says 3."),
+                    CheckerVerdict(Verdict.FAIL, VerdictTarget.TESTS, "test_add breaks the interface.")):
+        assert gate_verdict(verdict, bundle().spec, run) is verdict
+
+
+@pytest.mark.parametrize("reason", [
+    "test_add is unfair.", "The suite has poor coverage.", "test_add contradicts R9.",
+])
+def test_blaming_tests_without_evidence_is_overruled_but_stays_visible(reason) -> None:
+    blame = CheckerVerdict(Verdict.FAIL, VerdictTarget.TESTS, reason)
+    passed = gate_verdict(blame, bundle().spec, result())
+    failed = gate_verdict(blame, bundle().spec, result(exit_code=1, passed=0, failed=1))
+    assert passed.verdict is Verdict.PASS and passed.target is None
+    assert failed.verdict is Verdict.FAIL and failed.target is VerdictTarget.CODE
+    assert reason in passed.reason and reason in failed.reason
+
+
+def test_unnumbered_requirements_can_be_cited_by_position(ask) -> None:
+    llm = script(checker=[{**FAIL_CODE, "reason": "R2 is violated."}])
+    reply = ask(LogicCheckerActor, llm, "check", bundle(requirements=["adds", "is pure"]))
+    assert reply.value.verdict is Verdict.FAIL
+    assert "R1: adds\nR2: is pure" in llm.calls_for("checker")[0].user
+
+
+def test_checker_prompt_states_each_fact_once(ask) -> None:
+    llm = script()
+    red = replace(result(exit_code=1, passed=0, failed=1), trimmed_traceback="TRACE")
+    ask(LogicCheckerActor, llm, "check", bundle(red, assumptions=["ints only"]))
+    prompt = llm.calls_for("checker")[0].user
+    for text in (GOOD, SUITE, "BUILDER_WHY", "TESTER_WHY", "TRACE", "ints only", "1 failed",
+                 "R1: add(a, b) returns the sum", '<deleted path="old.py"/>'):
+        assert prompt.count(text.strip()) == 1, text
+    assert "HASH" not in prompt and "<acceptance_criteria>" not in prompt
+    assert len(prompt) < len(bundle(red, assumptions=["ints only"]).to_json())
+
+
+CALLER = '''"""Helpers."""
+from calc import add
+
+
+def twice(a):
+    """twice(3) is 6, for any `a`."""
+    return add(a, a)  # CALLER_BODY
+'''
+
+
+def grounded(tmp_path: Path, run: TestRunResult | None = None, code: str = SUITE, **files) -> VerificationBundle:
+    """A bundle with a raw spec and existing files; the patch replaces calc.py."""
+    src = tmp_path / "proj"
+    (src / "tests").mkdir(parents=True)
+    (src / "tests" / "test_old.py").write_text("def test_old():\n    'OLD_TEST'\n")
+    (src / "calc.py").write_text('def add(a, b):\n    """Adds up, never raises."""\n    return a - b  # OLD_BODY\n')
+    for name, text in {"caller.py": CALLER, **files}.items():
+        (src / name).write_text(text)
+    b = bundle(run)
+    return replace(b, raw_spec="Add `add(a, b)`. It must also accept None as zero.",
+                   context=load_task(spec_inline="s", inputs=[src]).context,
+                   tests=replace(b.tests, test_code=code))
+
+
+def test_checker_sees_the_original_spec_docstrings_and_unchanged_callers(ask, tmp_path) -> None:
+    llm = script()
+    ask(LogicCheckerActor, llm, "check", grounded(tmp_path))
+    prompt = llm.calls_for("checker")[0].user
+    for once in ("It must also accept None as zero.", "add(a, b): Adds up, never raises.", "CALLER_BODY",
+                 "twice(3) is 6"):
+        assert prompt.count(once) == 1, once
+    assert "OLD_BODY" not in prompt and "OLD_TEST" not in prompt
+    assert "test_add" not in prompt and "their source is left out" in prompt      # all passed
+
+
+def test_checker_prompt_shows_only_failing_tests_and_their_helpers(ask, tmp_path) -> None:
+    code = ("import calc\nLIMIT = 5\ndef helper(): ...\n@deco('PASSING')\ndef test_ok():\n    'PASSING'\n"
+            "def test_bad():\n    'FAILING'\nclass TestK:\n    def test_in(self): 'PASSING'\n")
+    red = replace(result(exit_code=1, passed=2, failed=1), trimmed_traceback="FAILED tests/test_generated.py::test_bad - x")
+    llm = script(checker=[PASS, PASS])
+    ask(LogicCheckerActor, llm, "check", grounded(tmp_path / "a", red, code))
+    ask(LogicCheckerActor, llm, "check", grounded(tmp_path / "b", replace(red, failed=2), code))
+    known, unknown = (c.user for c in llm.calls_for("checker"))
+    assert "FAILING" in known and "LIMIT = 5" in known and "def helper" in known and "PASSING" not in known
+    assert "2 passing test(s)" in known
+    assert "FAILING" in unknown and "PASSING" in unknown              # a failing name is missing: show all
+
+
+@pytest.mark.parametrize("reason, stands", [
+    ('add(None, 1) raises, but the spec says "It must also accept None as zero."', True),
+    ("add(None, 1) raises, but \u201cmust also accept   None as zero\u201d.", True),
+    ('caller.py: twice is wrong for None, although "twice(3) is 6, for any a".', True),
+    ('add(None, 1) raises, but the spec says "None must be treated like zero".', False),   # not its words
+    ('It breaks "None as zero".', False),                                                   # too short
+    ('The code has "return a - b  # OLD_BODY" in it.', False),                              # code is no rule
+    ('It breaks "It must also accept None as zero." for str, which is assumed.', False),
+])
+def test_an_exact_quote_is_evidence(ask, tmp_path, reason, stands) -> None:
+    llm = script(checker=[{**FAIL_CODE, "reason": reason}])
+    verdict = ask(LogicCheckerActor, llm, "check", grounded(tmp_path)).value
+    assert (verdict.verdict is Verdict.FAIL) is stands and reason in verdict.reason
+
+
+def test_checker_finds_a_mistake_of_the_plan_and_the_builder_gets_the_quote(tmp_path: Path) -> None:
+    quote = 'add(None, 1) raises, but the spec says "None counts as zero in add".'
+    fixed = "def add(a, b):\n    return (a or 0) + (b or 0)\n"
+    llm = script(builder=[build(GOOD), build(fixed)], checker=[{**FAIL_CODE, "reason": quote}, PASS])
+    task = replace(TASK, spec_text="Add add(a, b). None counts as zero in add.", holdout_tests=(
+        "from calc import add\n\ndef test_h():\n    assert add(None, 1) == 1  # HOLDOUT_MARK\n"))
+    report = run_task(tmp_path, llm, task)
+    assert report.is_scored and report.outcome is RunOutcome.VERIFIED
+    assert [r.route for r in report.rounds] == [Route.REPAIR, Route.TO_GRADER]
+    assert quote in llm.calls_for("builder")[1].user
+    assert "HOLDOUT_MARK" not in "".join(c.user + c.system for c in llm.calls)
+    assert "None counts as zero" not in llm.calls_for("tester")[0].user       # the Tester still gets the plan only
+
+
+STORE = """class Store:
+    def __init__(self):
+        self._rows = []
+
+    def add(self, row):
+        self._rows.append({new})
+
+    def rows(self):
+        return {out}
+"""
+ALIASED = STORE.format(new="row", out="list(self._rows)")
+COPIED = "import copy\n\n\n" + STORE.format(new="copy.deepcopy(row)", out="copy.deepcopy(self._rows)")
+STORE_PLAN = {**PLAN, "summary": "Add Store.", "acceptance_criteria": [],
+              "requirements": ["add(row) stores a row; rows() returns all rows. Neither shares data with the caller."],
+              "interface": {"module_path": "calc.py", "source": STORE.format(new="...", out="...")}}
+STORE_TASK = replace(TASK, spec_text="Add Store. It never shares a dict or list with the caller.")
+PLAIN_TEST = "from calc import Store\n\ndef test_rows():\n    s = Store()\n    s.add({'a': [1]})\n    assert s.rows() == [{'a': [1]}]\n"
+ALIAS_TESTS = PLAIN_TEST + """
+def test_input_is_not_shared():
+    s, row = Store(), {'a': [1]}
+    s.add(row)
+    row['a'].append(2)
+    assert s.rows() == [{'a': [1]}]
+
+def test_result_is_not_shared():
+    s = Store()
+    s.add({'a': [1]})
+    s.rows()[0]['a'].append(2)
+    assert s.rows() == [{'a': [1]}]
+"""
+
+
+def test_tester_and_checker_are_told_to_check_for_shared_nested_state(ask) -> None:
+    llm = script()
+    ask(TesterActor, llm, "generate_tests", bundle().spec)
+    ask(LogicCheckerActor, llm, "check", bundle())
+    (tester,), (checker,) = llm.calls_for("tester"), llm.calls_for("checker")
+    for words in ("dicts, lists, sets", "at least one aliasing test", "inside an input", "inside a returned value",
+                  "shared or changed in place"):
+        assert words in tester.system, words
+    for words in ("shared nested state", "stored or returned", "copy.deepcopy", "even if all tests pass"):
+        assert words in checker.system, words
+    assert GOOD not in tester.user and "BUILDER_WHY" not in tester.user      # still the spec only
+
+
+def test_an_aliasing_test_catches_a_shallow_copy_and_the_repair_passes(tmp_path: Path) -> None:
+    llm = script(planner=[STORE_PLAN], builder=[build(ALIASED), build(COPIED)],
+                 tester=[{"test_code": ALIAS_TESTS, "rationale": "r"}], checker=[FAIL_CODE, PASS])
+    report = run_task(tmp_path, llm, STORE_TASK)
+    assert [(r.run.passed, r.run.failed) for r in report.rounds] == [(1, 2), (3, 0)]
+    assert [r.route for r in report.rounds] == [Route.REPAIR, Route.TO_GRADER]
+
+
+def test_checker_can_stop_aliasing_that_the_tests_miss(tmp_path: Path) -> None:
+    reason = ("Store.add in calc.py keeps the caller's row, so row['a'].append(2) changes rows(), but the spec says "
+              '"It never shares a dict or list with the caller."')
+    llm = script(planner=[STORE_PLAN], builder=[build(ALIASED), build(COPIED)],
+                 tester=[{"test_code": PLAIN_TEST, "rationale": "r"}],
+                 checker=[{**FAIL_CODE, "reason": reason}, PASS])
+    report = run_task(tmp_path, llm, STORE_TASK)
+    assert [r.run.failed for r in report.rounds] == [0, 0]                   # green both times
+    assert [r.route for r in report.rounds] == [Route.REPAIR, Route.TO_GRADER]
+    assert reason in llm.calls_for("builder")[1].user
+
+
+def test_aliasing_that_no_rule_forbids_does_not_block() -> None:
+    finding = CheckerVerdict(Verdict.FAIL, VerdictTarget.CODE, "Store.add keeps the caller's row without a deepcopy.")
+    verdict = gate_verdict(finding, bundle().spec, result(), sources="Add Store.")
+    assert verdict.verdict is Verdict.PASS and "without a deepcopy" in verdict.reason
+
+
+def test_planner_prompt_skips_empty_sections_and_need_not_repeat_a_given_interface(ask) -> None:
+    given = "def add(a, b): ...\n"
+    llm = script(planner=[{**PLAN, "interface": {"module_path": "calc.py", "source": ""}}])
+    spec = ask(PlannerActor, llm, "plan", replace(TASK, interface_code=given)).value
+    prompt = llm.calls_for("planner")[0].user
+    assert spec.interface.source == given and prompt.count(given) == 1
+    assert "<existing_files>" not in prompt
 
 
 # --- guards ------------------------------------------------------------------------
@@ -312,6 +570,36 @@ SPENT = ResourceUsage(input_tokens=10**9)
 ])
 def test_decide_next(run, verdict, next_round, usage, route) -> None:
     assert decide_next(run, verdict, next_round, usage, GuardrailPolicy(RunConfig())) is route
+
+
+FAILED_TWO = ("FAILED tests/test_generated.py::test_a - assert 1 == 2\n"
+              "FAILED tests/test_generated.py::TestB::test_b[x y] - boom")
+BLAME_TWO = replace(BLAME, reason="test_a and test_b contradict R1.")
+
+
+def mostly_green(**changes) -> TestRunResult:
+    return replace(result(exit_code=1, passed=18, failed=2), trimmed_traceback=FAILED_TWO, **changes)
+
+
+def test_named_tests_that_contradict_the_spec_are_set_aside() -> None:
+    assert set_aside_tests(mostly_green(), BLAME_TWO) == ("test_a", "test_b")
+    route = decide_next(mostly_green(), BLAME_TWO, 5, SPENT, GuardrailPolicy(RunConfig()))
+    assert route is Route.TO_GRADER
+
+
+@pytest.mark.parametrize("run, verdict", [
+    (mostly_green(), replace(BLAME, reason="test_a contradicts R1.")),        # test_b not named
+    (mostly_green(), replace(BLAME, reason="test_a and test_bc contradict R1.")),
+    (mostly_green(), replace(CODE, reason="test_a and test_b fail, R1.")),    # the code is blamed
+    (mostly_green(passed=17), BLAME_TWO),                                     # over 10% of the suite
+    (mostly_green(errors=1), BLAME_TWO),
+    (mostly_green(timed_out=True), BLAME_TWO),
+    (mostly_green(exit_code=2), BLAME_TWO),
+    (mostly_green(passed=99, failed=3), BLAME_TWO),                           # a name was trimmed
+    (result(passed=20), BLAME_TWO),                                           # nothing failed
+])
+def test_failing_tests_are_not_set_aside_without_full_evidence(run, verdict) -> None:
+    assert set_aside_tests(run, verdict) == ()
 
 
 @pytest.mark.parametrize("route, if_passed, if_failed, if_none", [
@@ -451,7 +739,7 @@ def test_repeated_patch_halts_as_a_cycle(tmp_path: Path) -> None:
 def test_fail_tests_escalates_without_a_repair(tmp_path: Path) -> None:
     llm = script(checker=[FAIL_TESTS])
     report = run_task(tmp_path, llm)
-    assert report.outcome is RunOutcome.DRIFT_ESCALATED and "unstated" in report.halt_reason
+    assert report.outcome is RunOutcome.DRIFT_ESCALATED and "contradicts R1" in report.halt_reason
     assert len(llm.calls_for("builder")) == 1
 
 
@@ -531,6 +819,49 @@ def test_unsafe_path_is_a_scored_builder_failure(tmp_path: Path) -> None:
     assert report.is_scored and report.outcome is RunOutcome.GENUINE_FAILURE
     assert "Patch rejected" in report.halt_reason and report.holdout is None
     assert not list(tmp_path.rglob("x"))
+
+
+WRONG_TEST = "def test_wrong():\n    assert add(1, 1) == 3\n"
+MIXED = {**TESTS, "test_code": "import pytest\n" + SUITE + WRONG_TEST + (
+    "@pytest.mark.parametrize('n', range(9))\ndef test_zero(n):\n    assert add(n, 0) == n\n")}
+BLAME_WRONG = {**FAIL_TESTS, "reason": "test_wrong expects 3 for add(1, 1), which contradicts R1."}
+
+
+@pytest.mark.parametrize("holdout, outcome", [
+    (None, RunOutcome.VERIFIED), (SUITE, RunOutcome.VERIFIED),
+    ("from calc import add\n\ndef test_h():\n    assert add(1, 1) == 3  # HOLDOUT_MARK\n",
+     RunOutcome.WRONG_BUT_GREEN),
+])
+def test_a_wrong_test_is_set_aside_visibly_and_the_holdout_still_decides(
+        tmp_path: Path, holdout, outcome) -> None:
+    llm = script(tester=[MIXED], checker=[BLAME_WRONG])
+    report = run_task(tmp_path, llm, replace(TASK, holdout_tests=holdout))
+    assert report.is_scored and report.outcome is outcome and len(llm.calls) == 4
+    (only,) = report.rounds
+    assert only.run.failed == 1 and only.route is Route.TO_GRADER
+    assert only.verdict.target is VerdictTarget.TESTS                # recorded as it was given
+    assert report.tests.test_code == MIXED["test_code"] and report.tests.frozen
+    assert "test_wrong" in report.halt_reason
+    assert "were set aside" in (run_dir(tmp_path) / "report.html").read_text("utf-8")
+    (log_dir,) = (tmp_path / "logs").iterdir()
+    log = (log_dir / "run.log").read_text("utf-8")
+    assert "TESTS_SET_ASIDE" in log and "HOLDOUT_MARK" not in log
+
+
+def test_unproven_blame_leads_to_a_repair_not_an_escalation(tmp_path: Path) -> None:
+    vague = {**FAIL_TESTS, "reason": "test_add is unfair."}
+    llm = script(builder=[build(BAD), build(GOOD)], checker=[vague, PASS])
+    report = run_task(tmp_path, llm)
+    assert report.outcome is RunOutcome.VERIFIED
+    assert [r.route for r in report.rounds] == [Route.REPAIR, Route.TO_GRADER]
+
+
+def test_ungrounded_finding_does_not_cost_a_repair_round(tmp_path: Path) -> None:
+    llm = script(checker=[{**FAIL_CODE, "reason": DOCPATCH}])
+    report = run_task(tmp_path, llm)
+    assert report.is_scored and report.outcome is RunOutcome.VERIFIED
+    assert [r.route for r in report.rounds] == [Route.TO_GRADER] and len(llm.calls) == 4
+    assert DOCPATCH in report.rounds[0].verdict.reason           # the finding stays visible
 
 
 def test_pytest_errors_are_a_red_round_not_a_run_error(tmp_path: Path) -> None:

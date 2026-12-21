@@ -167,7 +167,7 @@ def test_errored_run_is_logged_as_not_scored(in_tmp, capsys) -> None:
 
 
 def test_drift_reason_is_recorded(in_tmp) -> None:
-    blame = {"verdict": "FAIL", "target": "tests", "reason": "test_add asserts unstated behaviour."}
+    blame = {"verdict": "FAIL", "target": "tests", "reason": "test_add contradicts R1, it is unstated."}
     _, log_dir = run(in_tmp, fake(checker=[blame], builder=[build(GOOD)]))
     summary = json.loads((log_dir / "summary.json").read_text("utf-8"))
     assert summary["outcome"] == "DRIFT_ESCALATED" and "unstated" in summary["drift_reason"]

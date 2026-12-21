@@ -83,7 +83,7 @@ def test_run_config_defaults_come_from_config_module():
     assert cfg.model_id == config.MODEL_ID == "claude-opus-5-5"
     assert cfg.effort == config.EFFORT == "high"
     assert cfg.max_rounds == 4
-    assert (cfg.token_budget, cfg.wall_clock_budget_s, cfg.llm_timeout_s, cfg.sandbox_timeout_s) == (200_000, 900.0, 120.0, 60.0)
+    assert (cfg.token_budget, cfg.wall_clock_budget_s, cfg.llm_timeout_s, cfg.sandbox_timeout_s) == (200_000, 900.0, 300.0, 60.0)
     assert cfg.traceback_max_lines == 40
     assert (cfg.max_files, cfg.max_file_bytes, cfg.max_total_bytes) == (200, 200_000, 2_000_000)
 
