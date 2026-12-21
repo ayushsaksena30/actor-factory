@@ -7,3 +7,6 @@ build/
 dist/
 # per-run state and reports (LLD §2)
 runs/
+.DS_Store
+reports/
+logs/
