@@ -3,15 +3,28 @@
 Pure functions, shared by the Supervisor and the single-agent baseline.
 """
 
+import re
+
 from actor_factory.schemas import HoldoutResult, Route, RunOutcome, TestRunResult
 
-__all__ = ["classify_outcome", "tests_passed"]
+__all__ = ["classify_outcome", "failed_tests", "tests_passed"]
+
+_FAILED = re.compile(r"^FAILED \S+?\.py::(?:\w+::)*(\w+)", re.MULTILINE)
 
 
 def tests_passed(run: TestRunResult) -> bool:
     """Exit code 0 is not enough: an all-skipped suite, or code that calls
     `os._exit(0)`, is green with nothing passed."""
     return run.green and run.passed >= 1
+
+
+def failed_tests(run: TestRunResult) -> tuple[str, ...]:
+    """Function names of the failing tests, once each. Empty if they aren't all
+    known, e.g. because the output was trimmed or tests errored or timed out."""
+    names = _FAILED.findall(run.trimmed_traceback)
+    if run.errors or run.timed_out or not names or len(names) != run.failed:
+        return ()
+    return tuple(dict.fromkeys(names))
 
 
 def classify_outcome(route: Route | None, holdout: HoldoutResult | None) -> RunOutcome:

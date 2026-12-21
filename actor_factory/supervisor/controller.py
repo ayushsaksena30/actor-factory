@@ -36,7 +36,7 @@ from actor_factory.schemas import (
 from actor_factory.supervisor.collection import collection_workspace
 from actor_factory.supervisor.guards import GuardrailPolicy, ast_sha256
 from actor_factory.supervisor.log import MessageLog, Redactor, RunLogDir
-from actor_factory.supervisor.routing import decide_next, repair_or_stop
+from actor_factory.supervisor.routing import decide_next, repair_or_stop, set_aside_tests
 from actor_factory.supervisor.state import (
     ResumeError, RunState, allowed_changes, load_state, manual_changes, save_state,
     save_workspace, sha256_text, workspace_hashes,
@@ -404,7 +404,8 @@ class _Run:
         self._state("CHECKING")
         bundle = VerificationBundle(spec=spec, patch=patch, tests=tests, run=run,
                                     builder_rationale=patch.rationale,
-                                    tester_rationale=tests.rationale)
+                                    tester_rationale=tests.rationale,
+                                    raw_spec=self.task.spec_text, context=self.task.context)
         try:
             verdict = self._receive(self._send("checker", "check", "verdict", bundle))
         except _BudgetExhausted:
@@ -416,7 +417,13 @@ class _Run:
         self._state("ROUTING", route.value)
         match route:
             case Route.TO_GRADER:
-                return route, None, None
+                names = set_aside_tests(run, verdict)
+                if not names:
+                    return route, None, None
+                reason = (f"{len(names)} failing test(s) set aside as contradicting the spec "
+                          f"({', '.join(names)}): {verdict.reason}")
+                self._state("TESTS_SET_ASIDE", reason)
+                return route, reason, None
             case Route.ESCALATE_TESTS:
                 return route, f"Logic Checker blamed the tests: {verdict.reason}", None
             case Route.HALT_BUDGET:
