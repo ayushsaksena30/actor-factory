@@ -256,6 +256,8 @@ class RunConfig(JsonRecord):
     max_file_bytes: int = config.MAX_FILE_BYTES
     max_total_bytes: int = config.MAX_TOTAL_BYTES
     allow_pytest_config_patches: bool = config.ALLOW_PYTEST_CONFIG_PATCHES
+    stream_logs: bool = config.STREAM_LOGS            # live actor lines on stdout
+    log_previews: bool = config.LOG_PREVIEWS          # one-line prompt/reply previews
 
     def __post_init__(self) -> None:
         if not self.model_id.strip():

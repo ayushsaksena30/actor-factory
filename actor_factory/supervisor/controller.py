@@ -7,12 +7,13 @@ request, logs every reply, and applies the deterministic rules in `guards` and
 
 import re
 import secrets
+import sys
 import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import pykka
 
@@ -22,13 +23,13 @@ from actor_factory.actors import (
 )
 from actor_factory.sandbox import PytestSandboxRunner, temporary_workspace
 from actor_factory.schemas import (
-    CheckerVerdict, HoldoutResult, PatchArtifact, RepairFeedback, Route, RoundRecord,
-    RunOutcome, RunReport, StagedWorkspace, StructuredSpec, TaskInput, TestRunResult,
-    TestSuiteArtifact, VerdictTarget, VerificationBundle,
+    CheckerVerdict, ContextBundle, HoldoutResult, PatchArtifact, RepairFeedback, Route,
+    RoundRecord, RunOutcome, RunReport, StagedWorkspace, StructuredSpec, TaskInput,
+    TestRunResult, TestSuiteArtifact, VerdictTarget, VerificationBundle,
 )
 from actor_factory.supervisor.collection import collection_workspace
 from actor_factory.supervisor.guards import GuardrailPolicy, ast_sha256
-from actor_factory.supervisor.log import MessageLog
+from actor_factory.supervisor.log import MessageLog, Redactor, RunLogDir
 from actor_factory.supervisor.routing import (
     classify_outcome, decide_next, repair_or_stop, tests_passed,
 )
@@ -42,29 +43,50 @@ _FUTURE_GRACE_S = 10.0     # lets the client's own timeout fire first and kill i
 
 
 class SupervisorController:
-    """`llm=None` uses the Claude Code CLI with each task's own config."""
+    """`llm=None` uses the Claude Code CLI with each task's own config.
+
+    `logs_dir` is resolved against the current directory at run time.
+    `stream` receives the live lines when `RunConfig.stream_logs` is set
+    (default: stdout).
+    """
 
     def __init__(self, llm: LLMClient | None = None, *, runs_dir: str | Path = "runs",
+                 logs_dir: str | Path = "logs", stream: TextIO | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._llm = llm
         self._runs_dir = Path(runs_dir)
+        self._logs_dir = Path(logs_dir)
+        self._stream = stream
         self._clock = clock
+        self.last_logs_dir: Path | None = None
 
     def run_task(self, task: TaskInput) -> RunReport:
         """Run one task and return its report.
 
         Never raises for a failed run: an actor or sandbox error is returned in
         `RunReport.error`, and such a run must be repeated, not scored. Writes
-        messages.jsonl, payloads/ and report.json to `<runs_dir>/<run_id>/`.
+        messages.jsonl, payloads/ and report.json to `<runs_dir>/<run_id>/`,
+        and always writes the readable logs to `<logs_dir>/<timestamp>/`.
         """
+        cfg = task.config
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", task.task_id)[:40]
         run_id = f"{safe}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
-        run = _Run(run_id, task, self._llm or ClaudeCodeCLIClient(task.config),
-                   MessageLog(self._runs_dir / run_id),
-                   GuardrailPolicy(task.config, clock=self._clock))
+        logs = RunLogDir.create(
+            self._logs_dir, redact=Redactor(task.holdout_tests),
+            stream=(self._stream or sys.stdout) if cfg.stream_logs else None,
+            previews=cfg.log_previews,
+            header={"run_id": run_id, "task_id": task.task_id, "model": cfg.model_id,
+                    "effort": cfg.effort, "max_rounds": cfg.max_rounds,
+                    "holdout": "yes (content never logged)" if task.holdout_tests else "no",
+                    "runs_dir": self._runs_dir / run_id})
+        self.last_logs_dir = logs.path
+        run = _Run(run_id, task, self._llm or ClaudeCodeCLIClient(cfg),
+                   MessageLog(self._runs_dir / run_id, mirror=logs),
+                   GuardrailPolicy(cfg, clock=self._clock))
         report = run.execute()
         (self._runs_dir / run_id / "report.json").write_text(
             report.to_json(indent=2), encoding="utf-8")
+        logs.finish(report, runs_dir=self._runs_dir / run_id)
         return report
 
 
@@ -116,7 +138,7 @@ class _Run:
         except Exception as exc:               # any actor/infra failure ends this run only
             error = f"{type(exc).__name__}: {exc}"
             halt_reason = "actor or infrastructure error"
-            self._note("error", error, payload=traceback.format_exception(exc))
+            self._note("error", error, payload=traceback.format_exception(exc), status="error")
         finally:
             self._stop_actors()
         self._state("REPORTED", f"error, not scored: {error}" if error else outcome.value)
@@ -186,7 +208,8 @@ class _Run:
 
         self._state("SANDBOX")
         run = runner.execute(ws, patch, tests.test_code, self.cfg.sandbox_timeout_s)
-        self._note("sandbox", _describe(run), payload=run.to_dict(), sender="sandbox")
+        self._note("sandbox", _describe(run), payload=run.to_dict(), sender="sandbox",
+                   status="pass" if tests_passed(run) else "fail", duration_s=run.duration_s)
 
         self._state("CHECKING")
         bundle = VerificationBundle(spec=spec, patch=patch, tests=tests, run=run,
@@ -235,7 +258,8 @@ class _Run:
                 self.cfg, workspace=copy, interface=spec.interface, test_path=tests.test_path,
             ).collect(tests.test_code)
         self._note("collection", f"{'ok' if result.ok else 'FAILED'}: {result.collected} collected",
-                   payload=result.output, sender="sandbox")
+                   payload=result.output, sender="sandbox",
+                   status="ok" if result.ok else "failed")
         return result.ok
 
     def _grade(self, ws: StagedWorkspace) -> HoldoutResult | None:
@@ -250,7 +274,8 @@ class _Run:
         run = runner.execute(ws, self.patch, self.task.holdout_tests)
         # Failure output quotes the hidden tests, so only the counts are kept.
         run = replace(run, trimmed_traceback="(holdout output withheld)")
-        self._note("holdout", _describe(run), sender="sandbox")
+        self._note("holdout", _describe(run), sender="grader",
+                   status="pass" if tests_passed(run) else "fail", duration_s=run.duration_s)
         return HoldoutResult(ran=True, passed=tests_passed(run), run=run)
 
     # -- actor messaging ----------------------------------------------------
@@ -261,7 +286,8 @@ class _Run:
         if not self.policy.within_budget(self.policy.usage):
             raise _BudgetExhausted(f"budget exhausted before {role}.{method}")
         self.log.append("supervisor", role, f"{kind}_request", self.round_num, f"{role}.{method}()",
-                        payload.to_dict() if payload is not None else None)
+                        payload.to_dict() if payload is not None else None,
+                        status="sent", preview=_preview_args(args))
         future = getattr(self._refs[role].proxy(), method)(*args)
         deadline = time.monotonic() + self.cfg.llm_timeout_s + _FUTURE_GRACE_S
         return _Pending(role, kind, self.round_num, future, deadline)
@@ -275,7 +301,9 @@ class _Run:
         self.policy.add_usage(reply.usage, checker=p.role == "checker")
         self.log.append(p.role, "supervisor", p.kind, p.round_num,
                         f"{_describe(reply.value)} [{reply.usage.total_tokens} tokens, "
-                        f"{reply.usage.wall_clock_s:.1f}s]", reply.value.to_dict())
+                        f"{reply.usage.wall_clock_s:.1f}s]", reply.value.to_dict(),
+                        status="ok", tokens=reply.usage.total_tokens,
+                        duration_s=reply.usage.wall_clock_s)
         return reply.value
 
     # -- logging ------------------------------------------------------------
@@ -283,9 +311,10 @@ class _Run:
     def _state(self, name: str, detail: str = "") -> None:
         self._note("state", f"{name}: {detail}" if detail else name)
 
-    def _note(self, kind: str, summary: str, *, payload: Any = None,
-              sender: str = "supervisor") -> None:
-        self.log.append(sender, "supervisor", kind, self.round_num, summary, payload)
+    def _note(self, kind: str, summary: str, *, payload: Any = None, sender: str = "supervisor",
+              status: str = "info", duration_s: float | None = None) -> None:
+        self.log.append(sender, "supervisor", kind, self.round_num, summary, payload,
+                        status=status, duration_s=duration_s)
 
     def _record(self, digest: str, run: TestRunResult | None,
                 verdict: CheckerVerdict | None, route: Route | None) -> None:
@@ -300,6 +329,31 @@ def _feedback(run: TestRunResult, verdict: CheckerVerdict, next_round: int) -> R
         trace = f"pytest exited with 0 but no test passed.\n{run.trimmed_traceback}"
     reason = verdict.reason if verdict.target is VerdictTarget.CODE else None
     return RepairFeedback(next_round=next_round, trimmed_traceback=trace, checker_reason=reason)
+
+
+def _preview_args(args: tuple[Any, ...]) -> str:
+    """One line describing what a request carries. Never the holdout: a
+    TaskInput is shown by its spec text only."""
+    parts = []
+    for arg in args:
+        match arg:
+            case TaskInput():
+                parts.append(f"spec: {arg.spec_text}; {len(arg.context.files)} file(s)")
+            case ContextBundle():
+                parts.append(f"{len(arg.files)} existing file(s)")
+            case RepairFeedback():
+                if arg.trimmed_traceback:
+                    last = arg.trimmed_traceback.strip().splitlines()[-1:]
+                    parts.append(f"failure: {last[0] if last else ''}")
+                if arg.checker_reason:
+                    parts.append(f"finding: {arg.checker_reason}")
+            case VerificationBundle():
+                parts.append(f"round bundle: {_describe(arg.run)}; patch {arg.patch.ast_sha256[:12]}")
+            case None:
+                continue
+            case _:
+                parts.append(_describe(arg))
+    return " | ".join(parts)
 
 
 def _describe(value: Any) -> str:

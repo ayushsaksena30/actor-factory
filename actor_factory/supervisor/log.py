@@ -1,25 +1,51 @@
-"""Append-only run log: `messages.jsonl` plus one file per large payload (LLD §7.2)."""
+"""Run logging (LLD §7.2).
+
+`MessageLog` is the append-only record of one run: `runs/<run_id>/messages.jsonl`
+plus one file per large payload. Every record can also be mirrored to a
+`RunLogDir`, the human-facing log written to `./logs/<YYYY-MM-DD_HH-MM-SS>/`:
+
+    run.log            every event, in order, one readable line each
+    events.jsonl       the same events as JSON objects
+    summary.json       outcome and per-actor totals (written by `finish`)
+    agents/<role>.log  the lines that involve one role
+
+The same lines go to the terminal only when `RunConfig.stream_logs` is set.
+Summaries and previews pass through a `Redactor` first, so holdout test lines
+and secret environment values never reach the console or these files.
+"""
 
 import json
+import os
+import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from actor_factory.schemas import MessageRecord
+from actor_factory.schemas import MessageRecord, RunReport
 
-__all__ = ["MessageLog"]
+__all__ = ["ROLES", "MessageLog", "Redactor", "RunLogDir"]
+
+ROLES = ("supervisor", "planner", "builder", "tester", "checker", "sandbox", "grader")
+TAG_WIDTH = 11
+PREVIEW_CHARS = 140
+
+_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", re.I)
+_SHARED_PREFIXES = ("import ", "from ", "def ", "async def ", "class ", "@", "#")
+_SECRET_SHAPE = re.compile(r"\b(?:sk-ant-[\w-]{8,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,})")
 
 
 class MessageLog:
     """Written only by the Supervisor's thread, so `seq` is a total order.
 
     Each record is on disk before `append` returns. Reopening a run directory
-    continues its sequence.
+    continues its sequence. With a `mirror`, each record is also passed on.
     """
 
-    def __init__(self, run_dir: Path) -> None:
+    def __init__(self, run_dir: Path, mirror: "RunLogDir | None" = None) -> None:
         self.run_dir = run_dir
         self.path = run_dir / "messages.jsonl"
+        self.mirror = mirror
         (run_dir / "payloads").mkdir(parents=True, exist_ok=True)
         self._records: list[MessageRecord] = []
         if self.path.exists():
@@ -31,8 +57,14 @@ class MessageLog:
         return tuple(self._records)
 
     def append(self, sender: str, recipient: str, kind: str, round_num: int,
-               summary: str, payload: Any = None) -> MessageRecord:
-        """`payload` is any JSON-serialisable value, stored in its own file."""
+               summary: str, payload: Any = None, *, status: str = "info",
+               tokens: int | None = None, duration_s: float | None = None,
+               preview: str | None = None) -> MessageRecord:
+        """`payload` is any JSON-serialisable value, stored in its own file.
+
+        The keyword arguments only feed the mirror. `preview` is a one-line
+        prompt summary for requests; replies are previewed from `payload`.
+        """
         seq = len(self._records) + 1
         ref = None
         if payload is not None:
@@ -45,4 +77,157 @@ class MessageLog:
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(rec.to_json() + "\n")
         self._records.append(rec)
+        if self.mirror is not None:
+            if preview is None and payload is not None and status == "ok":   # actor replies
+                preview = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            self.mirror.record(rec, status=status, tokens=tokens, duration_s=duration_s,
+                               preview=preview)
         return rec
+
+
+class Redactor:
+    """Masks secret environment values, token-shaped strings and holdout text."""
+
+    def __init__(self, holdout: str | None = None,
+                 environ: Mapping[str, str] | None = None) -> None:
+        env = os.environ if environ is None else environ
+        self._secrets = sorted({v for k, v in env.items() if _SECRET_NAME.search(k) and len(v) >= 8},
+                               key=len, reverse=True)
+        # Imports and `def test_...` lines are shared with the visible suite;
+        # the bodies (assertions, fixtures' data) are what must stay hidden.
+        lines = {ln.strip() for ln in (holdout or "").splitlines()}
+        lines = {ln for ln in lines if len(ln) >= 12 and not ln.startswith(_SHARED_PREFIXES)}
+        self._holdout = lines | {json.dumps(ln)[1:-1] for ln in lines}
+
+    def __call__(self, text: str) -> str:
+        if any(line in text for line in self._holdout):
+            return "[redacted: holdout]"
+        for value in self._secrets:
+            text = text.replace(value, "[redacted]")
+        return _SECRET_SHAPE.sub("[redacted]", text)
+
+
+class RunLogDir:
+    """The `./logs/<timestamp>/` folder of one run, plus the optional terminal stream."""
+
+    def __init__(self, path: Path, *, redact: Redactor, stream: TextIO | None = None,
+                 previews: bool = False) -> None:
+        self.path = path
+        self._redact = redact
+        self._stream = stream
+        self._previews = previews
+        self._round: int | None = None
+        self._pending: set[str] = set()
+        self._totals = {role: {"calls": 0, "tokens": 0, "duration_s": 0.0} for role in ROLES}
+        (path / "agents").mkdir(parents=True, exist_ok=True)
+        for name in ("run.log", "events.jsonl", *(f"agents/{r}.log" for r in ROLES)):
+            (path / name).touch()
+
+    @classmethod
+    def create(cls, logs_dir: str | Path, *, redact: Redactor, stream: TextIO | None = None,
+               previews: bool = False, header: Mapping[str, Any] = {}) -> "RunLogDir":
+        """Make `<logs_dir>/<YYYY-MM-DD_HH-MM-SS>/`; a suffix keeps runs in the same second apart."""
+        base = Path(logs_dir).resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        for n in range(1, 1000):
+            path = base / (stamp if n == 1 else f"{stamp}_{n}")
+            try:
+                path.mkdir()
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError(f"too many runs in {base} at {stamp}")
+        log = cls(path, redact=redact, stream=stream, previews=previews)
+        for key, value in header.items():
+            log._write(f"# {key}: {redact(str(value))}", ())
+        return log
+
+    def record(self, rec: MessageRecord, *, status: str = "info", tokens: int | None = None,
+               duration_s: float | None = None, preview: str | None = None) -> None:
+        if rec.round_num != self._round:
+            self._round = rec.round_num
+            title = "Planning" if rec.round_num == 0 else f"Round {rec.round_num}"
+            self._write(f"{'─' * 12} {title} {'─' * 12}", ())
+
+        if rec.kind.endswith("_request"):
+            actor, arrow = rec.recipient, "||" if self._pending else "->"
+            self._pending.add(rec.recipient)
+        elif rec.kind == "state":
+            actor, arrow = "supervisor", "··"
+        elif rec.kind == "error":
+            actor, arrow = "supervisor", "!!"
+            self._pending.clear()
+        else:
+            actor, arrow = rec.sender, "<-"
+            self._pending.discard(rec.sender)
+            if status != "info" and actor in self._totals and actor != "supervisor":
+                t = self._totals[actor]
+                t["calls"] += 1
+                t["tokens"] += tokens or 0
+                t["duration_s"] += duration_s or 0.0
+
+        summary = self._redact(rec.summary)
+        roles = {actor, rec.sender, rec.recipient} & set(ROLES)
+        self._write(self._line(rec.ts, rec.round_num, actor, f"{arrow} {summary}"), roles)
+        if self._previews and preview:
+            label = "prompt" if rec.kind.endswith("_request") else "reply"
+            self._write(f"{'':>{17 + TAG_WIDTH}}┆ {label}: {self._preview(preview)}", roles)
+        event = {"seq": rec.seq, "ts": rec.ts, "round": rec.round_num, "actor": actor,
+                 "from": rec.sender, "to": rec.recipient, "kind": rec.kind, "status": status,
+                 "tokens": tokens, "duration_s": duration_s, "summary": summary}
+        with (self.path / "events.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def finish(self, report: RunReport, *, runs_dir: Path | None = None) -> dict[str, Any]:
+        """Write summary.json and the DONE line; returns the summary."""
+        usage = report.usage
+        self._totals["supervisor"]["duration_s"] = usage.wall_clock_s
+        reason = self._redact(report.halt_reason) if report.halt_reason else None
+        summary = {
+            "run_id": report.run_id, "task_id": report.task_id, "system": report.system,
+            "outcome": report.outcome.value, "is_scored": report.is_scored,
+            "error": self._redact(report.error) if report.error else None,
+            "halt_reason": reason,
+            "drift_reason": reason if report.outcome.value == "DRIFT_ESCALATED" else None,
+            "rounds": len(report.rounds),
+            "holdout": (None if report.holdout is None
+                        else {"ran": report.holdout.ran, "passed": report.holdout.passed}),
+            "usage": {"llm_calls": usage.llm_calls, "total_tokens": usage.total_tokens,
+                      "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+                      "checker_tokens": usage.checker_tokens, "wall_clock_s": usage.wall_clock_s},
+            "actors": {r: {**t, "duration_s": round(t["duration_s"], 3)}
+                       for r, t in self._totals.items()},
+            "runs_dir": str(runs_dir) if runs_dir is not None else None,
+        }
+        (self.path / "summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        tail = (f"NOT SCORED · {summary['error']}" if report.error
+                else f"{len(report.rounds)} round(s) · {usage.llm_calls} calls · "
+                     f"{usage.total_tokens} tokens · {usage.wall_clock_s:.1f}s")
+        if reason and not report.error:
+            tail += f" · {reason}"
+        self._write(self._line(time.time(), self._round or 0, "supervisor",
+                               f"DONE {report.outcome.value} · {tail}"), ("supervisor",))
+        return summary
+
+    # -- output -------------------------------------------------------------
+
+    @staticmethod
+    def _line(ts: float, round_num: int, actor: str, text: str) -> str:
+        clock = time.strftime("%H:%M:%S", time.localtime(ts))
+        return f"[{clock}] [R{round_num}] [{actor.upper():<{TAG_WIDTH}}] {text}"
+
+    def _preview(self, text: str) -> str:
+        flat = self._redact(" ".join(text.split()))
+        return flat if len(flat) <= PREVIEW_CHARS else flat[:PREVIEW_CHARS - 1] + "…"
+
+    def _write(self, line: str, roles: Any) -> None:
+        with (self.path / "run.log").open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        for role in roles:
+            with (self.path / "agents" / f"{role}.log").open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        if self._stream is not None:
+            print(line, file=self._stream, flush=True)

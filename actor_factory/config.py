@@ -50,6 +50,17 @@ ALLOW_PYTEST_CONFIG_PATCHES: Final = False
 """If False, a patch touching pytest configuration (conftest.py, pytest.ini, ...)
 is rejected: it could change what the frozen tests mean."""
 
+# --- Run logging -----------------------------------------------------------------
+# Every run always writes ./logs/<YYYY-MM-DD_HH-MM-SS>/ (run.log, events.jsonl,
+# summary.json, agents/<role>.log). These only control the terminal.
+
+STREAM_LOGS: Final = False
+"""If True, print each actor message to stdout as it happens (`--log-stream`)."""
+
+LOG_PREVIEWS: Final = False
+"""If True, add a one-line prompt/response preview under each message
+(`--log-previews`), in the stream and in run.log."""
+
 # --- Input ingestion caps (LLD §5) --------------------------------------------
 # These guard against accidentally ingesting a huge repo or log. They are not
 # yet sized against TOKEN_BUDGET: 2 MB of code is far more than 200k tokens.
