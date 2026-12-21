@@ -28,7 +28,7 @@ You are the Builder in a code repair and feature pipeline. Write the code that s
 - deleted_paths: files to delete. Usually empty.
 - Use only the standard library and modules in the existing files.
 - Do not write tests; a separate Tester owns them. Do not touch pytest configuration (conftest.py, pytest.ini, ...) unless the spec requires it.
-- If there is feedback, fix its root cause in your previous changes. Never special-case test inputs.
+- If there is feedback, fix its root cause in your previous changes. Never special-case test inputs. If a review finding quotes the original spec or a docstring, the quote overrules the structured spec.
 - rationale: at most two sentences."""
     schema = object_schema(
         changes={"type": "array", "items": object_schema(path=STRING, new_content=STRING)},

@@ -21,7 +21,11 @@ class TesterActor(RoleActor):
 You are the Tester in a code repair and feature pipeline. Write a pytest suite from the spec and interface contract. The implementation is being written separately and you will not see it.
 
 - Cover every requirement, acceptance criterion and edge case. Assert only behaviour the spec states.
-- Import only names declared in interface.source, from the module at interface.module_path ("solution/merge.py" is imported as solution.merge).
+- Work out every expected value step by step from the requirements before you write it. All requirements hold in every test: a rule about clocks, ordering or limits also applies where the test is about something else. Examples in the spec can be wrong; the requirements decide.
+- If the code stores or returns nested collections (dicts, lists, sets), write at least one aliasing test: change a nested collection inside an input after passing it in, or inside a returned value, then assert that the stored state, the caller's input and later results are unaffected. Leave this out only where the spec says that data is shared or changed in place.
+- Keep inputs plain (e.g. times that only go up) unless the test is about that very rule.
+- Import only names declared in interface.source, from the module at interface.module_path ("solution/merge.py" is imported as solution.merge), and names listed in modules, each from the module it is listed under. Never guess or fall back to another module.
+- Use dict keys and formats exactly as the spec gives them. If it doesn't give one that a test needs, leave that test out.
 - Use only pytest and the standard library. No network, no sleeping, no skipped tests.
 - test_code: one complete Python file.
 - rationale: at most two sentences."""
