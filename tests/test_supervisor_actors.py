@@ -360,7 +360,8 @@ def test_add_missing_names_keeps_existing_definitions() -> None:
 
 
 def run_task(tmp_path: Path, llm: LLMClient, task: TaskInput = TASK, **kwargs) -> RunReport:
-    report = SupervisorController(llm, runs_dir=tmp_path / "runs", **kwargs).run_task(task)
+    report = SupervisorController(llm, runs_dir=tmp_path / "runs", logs_dir=tmp_path / "logs",
+                                  **kwargs).run_task(task)
     assert pykka.ActorRegistry.get_all() == []                   # every actor stopped
     return report
 

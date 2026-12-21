@@ -47,7 +47,8 @@ def fake(builder: list, checker: list, tests: dict = TESTS) -> FakeLLMClient:
 
 
 def run(tmp_path: Path, llm: FakeLLMClient, task: TaskInput = TASK) -> RunReport:
-    report = SupervisorController(llm, runs_dir=tmp_path / "runs").run_task(task)
+    report = SupervisorController(llm, runs_dir=tmp_path / "runs",
+                                  logs_dir=tmp_path / "logs").run_task(task)
     assert report.error is None and pykka.ActorRegistry.get_all() == []
     return report
 
