@@ -331,6 +331,7 @@ class StructuredSpec(JsonRecord):
     edge_cases: tuple[str, ...]
     interface: InterfaceContract
     assumptions: tuple[str, ...] = ()
+    modules: tuple[str, ...] = ()          # public signatures of the other existing modules, no bodies
 
 
 @record
@@ -397,6 +398,8 @@ class VerificationBundle(JsonRecord):
     run: TestRunResult
     builder_rationale: str
     tester_rationale: str
+    raw_spec: str = ""                     # the person's own words; the plan may have lost some
+    context: ContextBundle = ContextBundle()   # the input files, before the patch
 
 
 @record

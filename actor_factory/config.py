@@ -35,8 +35,9 @@ Estimate; check it against real per-role usage in the dry run."""
 WALL_CLOCK_BUDGET_S: Final = 900.0
 """15 min per task: 10 tasks x 2 systems x 15 min."""
 
-LLM_TIMEOUT_S: Final = 120.0
-"""Per actor call (`future.get(timeout=...)`). Estimate; check in the dry run."""
+LLM_TIMEOUT_S: Final = 300.0
+"""Per actor call (`future.get(timeout=...)`). 120 s cut off Planner calls that
+would have finished: the longest call measured (Haiku 5.5, medium) took 144 s."""
 
 SANDBOX_TIMEOUT_S: Final = 60.0
 """Per pytest run. PoC suites take seconds; this only catches hangs."""
