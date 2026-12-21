@@ -4,7 +4,9 @@ from actor_factory.actors.base import (
     STRING, STRINGS, RoleActor, RoleOutputError, RoleReply, object_schema, render_context,
 )
 from actor_factory.actors.llm import LLMClient
-from actor_factory.schemas import ContextBundle, PatchArtifact, RepairFeedback, StructuredSpec
+from actor_factory.schemas import (
+    ContextBundle, FileChange, PatchArtifact, RepairFeedback, StructuredSpec,
+)
 
 __all__ = ["BuilderActor"]
 
@@ -64,6 +66,10 @@ You are the Builder in a code repair and feature pipeline. Write the code that s
         })
         self._changes = merged
         return RoleReply(patch, usage)
+
+    def restore(self, changes: tuple[FileChange, ...]) -> None:
+        """Take over the changes of an earlier run, so a resumed repair builds on them."""
+        self._changes = {c.path: c.new_content for c in changes}
 
     def discard(self, paths: tuple[str, ...]) -> None:
         """Forget rejected changes, so later cumulative patches leave them out."""

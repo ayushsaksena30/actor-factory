@@ -473,9 +473,10 @@ class RunReport(JsonRecord):
     halt_reason: str | None = None
     error: str | None = None               # actor/infra error; such runs are re-run, not scored
     oscillations_observed: int = 0         # baseline only: repeated hashes found after the run
+    resumes: int = 0                       # how often a person resumed the run
 
     @property
     def is_scored(self) -> bool:
-        """False for errored runs: their `outcome` is only a placeholder, so
-        repeat them and leave them out of every metric."""
-        return self.error is None
+        """False for errored runs, whose `outcome` is only a placeholder, and for
+        resumed runs, whose outcome had human help. Leave both out of every metric."""
+        return self.error is None and self.resumes == 0

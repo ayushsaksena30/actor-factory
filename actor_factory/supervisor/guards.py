@@ -5,7 +5,7 @@ import hashlib
 import time
 import tomllib
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any
@@ -24,12 +24,13 @@ separately: only its pytest section is protected."""
 class GuardrailPolicy:
     """One instance per run: it holds the seen hashes, the usage and the clock."""
 
-    def __init__(self, config: RunConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, config: RunConfig, *, clock: Callable[[], float] = time.monotonic,
+                 seen: Iterable[str] = ()) -> None:
         self._config = config
         self._clock = clock
         self._start = clock()
         self._spent = ResourceUsage()
-        self._seen: set[str] = set()
+        self._seen: set[str] = set(seen)       # a resumed run passes its earlier hashes
 
     def add_usage(self, call: ResourceUsage, *, checker: bool = False) -> None:
         s = self._spent
@@ -46,6 +47,10 @@ class GuardrailPolicy:
         """Spend so far. `wall_clock_s` is elapsed run time, not summed call
         time, so concurrent calls aren't counted twice."""
         return replace(self._spent, wall_clock_s=self._clock() - self._start)
+
+    @property
+    def seen_hashes(self) -> tuple[str, ...]:
+        return tuple(sorted(self._seen))
 
     def within_round_limit(self, round_num: int) -> bool:
         return round_num <= self._config.max_rounds

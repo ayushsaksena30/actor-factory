@@ -191,7 +191,7 @@ class RunLogDir:
             "error": self._redact(report.error) if report.error else None,
             "halt_reason": reason,
             "drift_reason": reason if report.outcome.value == "DRIFT_ESCALATED" else None,
-            "rounds": len(report.rounds),
+            "rounds": len(report.rounds), "resumes": report.resumes,
             "holdout": (None if report.holdout is None
                         else {"ran": report.holdout.ran, "passed": report.holdout.passed}),
             "usage": {"llm_calls": usage.llm_calls, "total_tokens": usage.total_tokens,
