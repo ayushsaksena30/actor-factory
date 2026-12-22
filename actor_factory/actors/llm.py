@@ -68,8 +68,9 @@ class ClaudeCodeCLIClient:
     def complete(self, system: str, user: str, *, role: str,
                  schema: Mapping[str, Any] | None = None) -> LLMResponse:
         cfg = self._config
+        model, effort = cfg.for_role(role)     # per-role override, else the run's default
         cmd = [self._executable, "-p", "--output-format", "json",
-               "--model", cfg.model_id, "--effort", cfg.effort,
+               "--model", model, "--effort", effort,
                "--tools", "", "--strict-mcp-config", "--safe-mode",
                "--no-session-persistence", "--system-prompt", system]
         if schema is not None:
