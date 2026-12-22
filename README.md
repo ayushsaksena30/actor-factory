@@ -38,7 +38,7 @@ uv run python -m actor_factory resume <run_id> --choice 1   # 1 patch code, 2 up
 
 ### Models and effort per role
 
-`--model` and `--effort` set the default for every role. Each role can be set on its own, and falls back to the default when it isn't:
+`--model` and `--effort` set the default for every role. Without them, the pinned defaults in `actor_factory/config.py` apply: `claude-haiku-5-5` at `medium` effort. Each role can be set on its own, and falls back to the default when it isn't:
 
 ```bash
 uv run python -m actor_factory run --task-dir tasks/ledger --model claude-haiku-5-5 --effort medium \

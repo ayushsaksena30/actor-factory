@@ -80,8 +80,8 @@ SAMPLES = [
 
 def test_run_config_defaults_come_from_config_module():
     cfg = RunConfig()
-    assert cfg.model_id == config.MODEL_ID == "claude-opus-5-5"
-    assert cfg.effort == config.EFFORT == "high"
+    assert cfg.model_id == config.MODEL_ID == "claude-haiku-5-5"
+    assert cfg.effort == config.EFFORT == "medium"
     assert cfg.max_rounds == 4
     assert (cfg.token_budget, cfg.wall_clock_budget_s, cfg.llm_timeout_s, cfg.sandbox_timeout_s) == (200_000, 900.0, 300.0, 60.0)
     assert cfg.traceback_max_lines == 40
@@ -188,4 +188,4 @@ def test_python_m_actor_factory_imports_cleanly():
     root = Path(__file__).resolve().parents[1]
     proc = subprocess.run([sys.executable, "-m", "actor_factory"], cwd=root, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
-    assert "claude-opus-5-5" in proc.stdout and "max_rounds=4" in proc.stdout
+    assert "claude-haiku-5-5" in proc.stdout and "max_rounds=4" in proc.stdout

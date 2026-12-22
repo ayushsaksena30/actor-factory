@@ -12,12 +12,12 @@ from typing import Final
 
 # --- Model (identical for Actor Factory and the baseline) -------------------
 
-MODEL_ID: Final = "claude-opus-5-5"
+MODEL_ID: Final = "claude-haiku-5-5"
 """Pinned model ID. Never a moving alias: results must be reproducible."""
 
-EFFORT: Final = "high"
-"""Explicit effort level (`output_config.effort`). Opus 5.5 defaults to
-"medium", so it is always sent explicitly; "high" suits coding work."""
+EFFORT: Final = "medium"
+"""Explicit effort level (`output_config.effort`), always sent explicitly so
+results don't depend on a model's own default."""
 
 EFFORT_LEVELS: Final = ("low", "medium", "high", "xhigh", "max")
 
