@@ -121,7 +121,8 @@ PHASES = [
         {"name": f"Benchmark tasks (≥{MIN_TASKS} with spec, holdout, reference)",
          "evidence": "benchmark_tasks"},
         {"name": "Benchmark runner / metrics",
-         "symbols": [("**/*bench*.py", "*")],
+         "symbols": [("actor_factory/benchmark/*.py", n) for n in
+                     ("run_benchmark", "summarize", "check_tasks")],
          "tests": ["tests/test_bench*.py::*"]},
         {"name": "Full run: both systems on every task", "evidence": "full_run"},
     ]},

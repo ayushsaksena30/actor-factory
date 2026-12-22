@@ -1,49 +1,91 @@
 # Actor Factory
 
-> **Work in progress.** This is a PoC scaffold. This README will be updated as implementation and benchmarking progress.
+Actor Factory is a single-machine Python prototype for code repair and feature implementation. It is compared against a matched single-agent baseline.
 
-## Overview
-
-Actor Factory is a single-machine Python prototype for code repair and feature implementation:
-- **Actors:** Claude runs (via the Anthropic API) as isolated role actors, each a Pykka `ThreadingActor`:
-  - **Planner:** turns the raw spec into a structured spec.
+- **Actors:** Claude runs as isolated role actors, each a Pykka `ThreadingActor`. Calls go through the Claude Code CLI (`claude -p`), with `ANTHROPIC_API_KEY` removed from the child environment so the logged-in subscription is used.
+  - **Planner:** turns the raw spec into a structured spec and an interface contract.
   - **Builder:** writes the patch.
-  - **Tester:** writes tests from the spec first, without seeing the Builder's code.
-  - **Logic Checker:** gives a PASS/FAIL verdict.
-- **Supervisor:** a deterministic controller that routes every message between actors and logs it. Repair loops are bounded:
+  - **Tester:** writes tests from the spec only, without seeing the Builder's code.
+  - **Logic Checker:** gives a PASS/FAIL verdict against the original spec, the docstrings and the pytest result.
+- **Supervisor:** a deterministic controller that routes every message between actors and logs it. Actors never reference each other. Repair loops are bounded:
   - at most 4 rounds
-  - a per-task token and time budget
+  - a per-task token budget (200,000) and wall-clock budget (900 s), and 300 s per LLM call
   - an AST-normalised SHA-256 hash of each patch, which stops a loop that repeats a patch.
-- **Hidden Grader:** each result is graded with human-authored holdout tests that the agents never see. These tests catch "wrong but green" results.
-- **Baseline:** results are compared against a matched single-agent baseline.
+- **Hidden grader:** each result is graded with human-written holdout tests that the agents never see. These tests catch "wrong but green" results.
+- **Baseline:** one model writes the code and its own tests, under the same default model, effort, limits, sandbox and grader. By default it makes a single pass; the LLD repair loop can be switched on for ablations.
+
+## Status
+
+| Phase | State |
+|---|---|
+| 1. Skeleton, schemas, input loading, sandbox | done |
+| 2. Actors, Supervisor, guardrails, routing | done |
+| 3. Holdout grader, HTML report, `run` / `resume`, always-on logging | done |
+| 4. Matched baseline and benchmark | baseline, `bench` runner and 16 tasks in place; full run pending |
+
+The test suite uses a fake LLM only: `uv run --extra dev pytest`.
+
+## Usage
+
+Requires Python 3.12+, [uv](https://docs.astral.sh/uv/), and a logged-in Claude Code CLI for real runs.
+
+```bash
+uv run python -m actor_factory                       # print the pinned run defaults
+uv run python -m actor_factory run --task-dir tasks/ledger --effort medium
+uv run python -m actor_factory run --spec-file spec.md --input src/ --holdout test_holdout.py
+uv run python -m actor_factory resume <run_id> --choice 1   # 1 patch code, 2 update spec, 3 inspect, 4 manual fix
+```
+
+### Models and effort per role
+
+`--model` and `--effort` set the default for every role. Each role can be set on its own, and falls back to the default when it isn't:
+
+```bash
+uv run python -m actor_factory run --task-dir tasks/ledger --model claude-haiku-5-5 --effort medium \
+    --planner-model claude-opus-5-5 --checker-effort high
+```
+
+The flags are `--planner-model`, `--builder-model`, `--tester-model`, `--checker-model` and the matching `--planner-effort`, `--builder-effort`, `--tester-effort` and `--checker-effort`. In code, set `RunConfig(planner_model=..., checker_effort=...)`; `RunConfig.for_role(role)` returns the resolved pair. The baseline always uses the defaults. The resolved settings are recorded in `report.json` (`role_settings`), `summary.json` (`models`), the `run.log` header, and on each role's events in `events.jsonl`.
+
+A run writes `runs/<run_id>/` (`report.json`, `report.html`, `state.json`, the message log and payloads, and an editable `spec.md` and `workspace/` for `resume`). It always writes readable logs to `logs/<timestamp>/`: `run.log`, `events.jsonl`, `summary.json` and one log per role. Secrets and holdout text are redacted. `--log-stream` also prints the messages live.
+
+Only scored runs count in metrics (`RunReport.is_scored`): errored runs, timeouts included, and resumed runs are left out.
+
+## Benchmark
+
+```bash
+uv run python -m actor_factory bench --check                     # each reference passes its holdout, each starter fails it (no LLM)
+uv run python -m actor_factory bench --model claude-haiku-5-5 --effort medium --reps 5 --jobs 4
+uv run python -m actor_factory bench --task ledger --task recur --reps 3
+uv run python -m actor_factory bench --baseline-max-rounds 4      # the baseline repairs too (LLD mode)
+uv run python -m actor_factory bench --model claude-haiku-5-5 --checker-model claude-opus-5-5
+```
+
+The baseline makes a strict single pass by default (`--baseline-single-pass`): one call, then its own tests and the holdout run once. `--baseline-max-rounds N` gives it a repair loop of up to N rounds. Actor Factory always uses `--max-rounds` (default 4). The `bench` model and effort flags are the same as for `run`, and the per-role ones apply to Actor Factory only.
+
+`bench` loads each task once and gives the same `TaskInput` to both systems. Results go to `reports/bench/<timestamp>/`:
+
+- `results.json`: one row per run, with `holdout_passed`, `wrong_but_green`, `rounds`, `tokens`, `wall_clock_s`, `timeout` and `error`.
+- `summary.json` and `summary.md`: per-task and total figures, and paired AF wins and losses by repetition.
+
+Each task in `tasks/<task_id>/` has a `spec.md`, optional `interface.py` and `inputs/`, `holdout/test_holdout.py` and a `reference/` solution. `holdout/` and `reference/` are never loaded into an agent's context. See `tasks/README.md` for where the tasks came from.
 
 ## Repository layout
 
 ```text
 actor_factory/
-├── __main__.py      # `python -m actor_factory` entry point (stub for now)
-├── config.py        # run defaults: pinned model, effort, round cap, budgets, input caps
-├── schemas.py       # frozen dataclasses + enums, JSON-serialisable
-├── inputs/          # spec sources, file/directory ingestion (planned)
-├── actors/          # Planner, Builder, Tester, Logic Checker + API client (planned)
-├── supervisor/      # controller, guardrails, routing, message log (planned)
-├── sandbox/         # workspace staging + pytest runner (planned)
-├── grading/         # holdout grader + outcome classification (planned)
-├── report/          # HTML run report (planned)
-└── baseline/        # single-agent baseline (planned)
-tests/               # pytest suite (schema stage)
+├── __main__.py      # `python -m actor_factory` → cli.main
+├── cli.py           # run, resume and bench subcommands
+├── config.py        # pinned model, effort, round cap, budgets, timeouts, input caps
+├── schemas.py       # frozen, JSON-serialisable records and enums
+├── inputs/          # spec sources, file/directory ingestion, ignore rules, caps
+├── actors/          # Planner, Builder, Tester, Logic Checker + Claude CLI and fake clients
+├── supervisor/      # controller, guardrails, routing, message log, resume state
+├── sandbox/         # workspace staging + pytest runner
+├── grading/         # holdout grader + outcome classification
+├── report/          # self-contained HTML run report with the drift UI
+├── baseline/        # SingleAgentBaseline
+└── benchmark/       # runner, summary and task checks behind `bench`
+tasks/               # 16 benchmark tasks
+tests/               # pytest suite (fake LLM only)
 ```
-
-## Quick checks (schema stage)
-
-Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
-
-```bash
-uv run --extra dev pytest          # run the test suite
-uv run python -m actor_factory     # print the pinned run defaults
-```
-
-## Status
-
-- **Current stage:** schema stage. The package skeleton, `config.py` and `schemas.py` are in place. Actors, the Supervisor loop, the sandbox, grading, reporting and the baseline are not implemented yet.
-- **Later:** full documentation, usage instructions and benchmark results will come as those stages land.
