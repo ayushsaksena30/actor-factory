@@ -21,6 +21,15 @@ EFFORT: Final = "high"
 
 EFFORT_LEVELS: Final = ("low", "medium", "high", "xhigh", "max")
 
+AGENT_ROLES: Final = ("planner", "builder", "tester", "checker")
+"""Roles whose model and effort can be set on their own (`RunConfig.for_role`)."""
+
+ROLE_MODELS: Final[dict[str, str | None]] = dict.fromkeys(AGENT_ROLES)
+"""Per-role model overrides. None = use MODEL_ID."""
+
+ROLE_EFFORTS: Final[dict[str, str | None]] = dict.fromkeys(AGENT_ROLES)
+"""Per-role effort overrides. None = use EFFORT."""
+
 # --- Loop control ------------------------------------------------------------
 
 MAX_ROUNDS: Final = 4

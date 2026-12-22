@@ -258,6 +258,15 @@ class RunConfig(JsonRecord):
     allow_pytest_config_patches: bool = config.ALLOW_PYTEST_CONFIG_PATCHES
     stream_logs: bool = config.STREAM_LOGS            # live actor lines on stdout
     log_previews: bool = config.LOG_PREVIEWS          # one-line prompt/reply previews
+    # Per-role overrides; None falls back to model_id / effort (see `for_role`).
+    planner_model: str | None = config.ROLE_MODELS["planner"]
+    builder_model: str | None = config.ROLE_MODELS["builder"]
+    tester_model: str | None = config.ROLE_MODELS["tester"]
+    checker_model: str | None = config.ROLE_MODELS["checker"]
+    planner_effort: str | None = config.ROLE_EFFORTS["planner"]
+    builder_effort: str | None = config.ROLE_EFFORTS["builder"]
+    tester_effort: str | None = config.ROLE_EFFORTS["tester"]
+    checker_effort: str | None = config.ROLE_EFFORTS["checker"]
 
     def __post_init__(self) -> None:
         if not self.model_id.strip():
@@ -271,6 +280,24 @@ class RunConfig(JsonRecord):
                 raise ValueError(f"{name} must be positive")
         if self.max_file_bytes > self.max_total_bytes:
             raise ValueError("max_file_bytes cannot exceed max_total_bytes")
+        for role in config.AGENT_ROLES:
+            model, effort = getattr(self, f"{role}_model"), getattr(self, f"{role}_effort")
+            if model is not None and not model.strip():
+                raise ValueError(f"{role}_model must be None or a non-empty, pinned model ID")
+            if effort is not None and effort not in config.EFFORT_LEVELS:
+                raise ValueError(f"{role}_effort must be one of {config.EFFORT_LEVELS}, got {effort!r}")
+
+    def for_role(self, role: str) -> tuple[str, str]:
+        """(model, effort) for one role. Roles without an override, and other
+        callers such as the baseline, get model_id and effort."""
+        if role not in config.AGENT_ROLES:
+            return self.model_id, self.effort
+        return (getattr(self, f"{role}_model") or self.model_id,
+                getattr(self, f"{role}_effort") or self.effort)
+
+    def role_settings(self) -> "tuple[RoleSetting, ...]":
+        """The resolved setting of every agent role, for reports and logs."""
+        return tuple(RoleSetting(role, *self.for_role(role)) for role in config.AGENT_ROLES)
 
 
 @record
@@ -461,6 +488,15 @@ class RoundRecord(JsonRecord):
 
 
 @record
+class RoleSetting(JsonRecord):
+    """The model and effort one role actually ran with."""
+
+    role: str
+    model_id: str
+    effort: str
+
+
+@record
 class RunReport(JsonRecord):
     run_id: str
     task_id: str
@@ -477,6 +513,7 @@ class RunReport(JsonRecord):
     error: str | None = None               # actor/infra error; such runs are re-run, not scored
     oscillations_observed: int = 0         # baseline only: repeated hashes found after the run
     resumes: int = 0                       # how often a person resumed the run
+    role_settings: tuple[RoleSetting, ...] = ()   # resolved (model, effort) per role
 
     @property
     def is_scored(self) -> bool:
