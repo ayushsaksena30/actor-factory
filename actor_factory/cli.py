@@ -1,4 +1,4 @@
-"""Command line: `python -m actor_factory run ...` and `resume ...` (LLD §2).
+"""Command line: `python -m actor_factory run ...`, `resume ...` and `bench ...` (LLD §2).
 
 Every run and resume writes ./logs/<timestamp>/; `--log-stream` also prints the
 actor messages live. Exit code: 0 finished, 1 actor or infrastructure error,
@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--holdout", metavar="PATH", help="hidden tests used only for grading")
     run.add_argument("--mode", choices=[m.value for m in TaskMode])
     run.add_argument("--task-id")
-    run.add_argument("--effort", choices=config.EFFORT_LEVELS)
+    _add_model_options(run)
     run.add_argument("--max-rounds", type=int)
     _add_output_options(run)
 
@@ -47,7 +47,37 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--holdout", metavar="PATH",
                         help="the original holdout tests, if they have moved")
     _add_output_options(resume)
+
+    bench = sub.add_parser("bench", help="compare Actor Factory with the single-agent baseline")
+    bench.add_argument("--tasks-dir", default="tasks", metavar="DIR",
+                       help="directory of task dirs (spec.md, holdout/test_holdout.py, ...)")
+    bench.add_argument("--task", action="append", default=[], metavar="NAME",
+                       help="only this task (repeatable)")
+    bench.add_argument("--reps", type=int, default=1, help="runs per task and system")
+    bench.add_argument("--system", action="append", choices=["actor_factory", "single_agent_baseline"],
+                       help="only this system (repeatable; default: both)")
+    _add_model_options(bench)
+    bench.add_argument("--max-rounds", type=int, help="Actor Factory's round cap")
+    mode = bench.add_mutually_exclusive_group()
+    mode.add_argument("--baseline-single-pass", action="store_true",
+                      help="the baseline makes exactly one call, no repairs (the default)")
+    mode.add_argument("--baseline-max-rounds", type=int, metavar="N",
+                      help="the baseline repairs its own failures for up to N rounds (LLD mode)")
+    bench.add_argument("--jobs", type=int, default=1, help="runs at the same time")
+    bench.add_argument("--out", metavar="DIR", help="results folder (default: reports/bench/<timestamp>)")
+    bench.add_argument("--check", action="store_true",
+                       help="only check that each reference passes its holdout and the inputs don't (no LLM)")
+    _add_output_options(bench)
     return parser
+
+
+def _add_model_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", help="default model for every role (default: the pinned one)")
+    parser.add_argument("--effort", choices=config.EFFORT_LEVELS, help="default effort for every role")
+    for role in config.AGENT_ROLES:
+        parser.add_argument(f"--{role}-model", metavar="MODEL", help=f"{role} only (default: --model)")
+        parser.add_argument(f"--{role}-effort", choices=config.EFFORT_LEVELS,
+                            help=f"{role} only (default: --effort)")
 
 
 def _add_output_options(parser: argparse.ArgumentParser) -> None:
@@ -61,8 +91,15 @@ def _add_output_options(parser: argparse.ArgumentParser) -> None:
 
 def config_from_args(args: argparse.Namespace) -> RunConfig:
     cfg = RunConfig(stream_logs=args.log_stream, log_previews=args.log_previews)
+    if args.model:
+        cfg = replace(cfg, model_id=args.model)
     if args.effort is not None:
         cfg = replace(cfg, effort=args.effort)
+    for role in config.AGENT_ROLES:
+        for kind in ("model", "effort"):
+            value = getattr(args, f"{role}_{kind}")
+            if value is not None:
+                cfg = replace(cfg, **{f"{role}_{kind}": value})
     if args.max_rounds is not None:
         cfg = replace(cfg, max_rounds=args.max_rounds)
     return cfg
@@ -76,6 +113,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"actor_factory {__version__}: model={cfg.model_id} effort={cfg.effort} "
               f"max_rounds={cfg.max_rounds}. Usage: python -m actor_factory run --help")
         return 0
+    if args.command == "bench":
+        return _bench(args)
     from actor_factory.supervisor import ResumeError, SupervisorController   # keeps --help fast
 
     controller = SupervisorController(runs_dir=args.runs_dir, logs_dir=args.logs_dir)
@@ -94,6 +133,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     logs = f" · logs: {controller.last_logs_dir}" if controller.last_logs_dir else ""
     print(f"{report.task_id}: {status}{logs} · report: {controller.last_report_path}")
     return 1 if report.error else 0
+
+
+def _bench(args: argparse.Namespace) -> int:
+    import time
+
+    from actor_factory.benchmark import (
+        check_tasks, discover_tasks, format_table, run_benchmark, summarize, write_results,
+    )
+
+    try:
+        cfg = config_from_args(args)
+        dirs = discover_tasks(args.tasks_dir, args.task)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.check:
+        checks = check_tasks(dirs, cfg)
+        for c in checks:
+            ref = {True: "passes", False: "FAILS", None: "missing"}[c.reference_passes]
+            print(f"{'ok ' if c.ok else 'BAD'} {c.task_id}: reference {ref}, "
+                  f"inputs {'fail' if c.starter_fails else 'PASS'} the holdout")
+        return 0 if all(c.ok for c in checks) else 1
+
+    out = Path(args.out or Path("reports") / "bench" / time.strftime("%Y-%m-%d_%H-%M-%S"))
+    baseline_rounds = args.baseline_max_rounds or 1
+    roles = ", ".join(f"{s.role}={s.model_id}/{s.effort}" for s in cfg.role_settings())
+    print(f"benchmark: {len(dirs)} task(s) x {args.reps} rep(s), llm_timeout_s={cfg.llm_timeout_s:g}\n"
+          f"  actor_factory: {roles}, max_rounds={cfg.max_rounds}\n"
+          f"  baseline: {cfg.model_id}/{cfg.effort}, "
+          f"{'single pass' if baseline_rounds == 1 else f'up to {baseline_rounds} rounds'}", flush=True)
+
+    def show(run) -> None:
+        status = f"error: {run.error}" if run.error else (
+            f"{run.outcome}, holdout {'passed' if run.holdout_passed else 'failed'}")
+        print(f"  {run.task_id} [{run.system}] rep {run.rep}: {status}", flush=True)
+
+    try:
+        runs = run_benchmark(dirs, config=cfg, reps=args.reps, systems=args.system or SYSTEMS_DEFAULT,
+                             runs_dir=args.runs_dir, logs_dir=args.logs_dir, jobs=args.jobs,
+                             baseline_max_rounds=baseline_rounds, progress=show)
+    except (ValueError, InputError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    summary = summarize(runs)
+    write_results(out, runs, summary, config=cfg, baseline_max_rounds=baseline_rounds)
+    print(format_table(summary))
+    print(f"results: {out}")
+    return 0
+
+
+SYSTEMS_DEFAULT = ("actor_factory", "single_agent_baseline")
 
 
 def _load(args: argparse.Namespace) -> TaskInput:
