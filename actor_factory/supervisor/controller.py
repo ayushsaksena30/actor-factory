@@ -159,11 +159,13 @@ class SupervisorController:
         redact = Redactor(task.holdout_tests)
         header = {"run_id": run_id, "task_id": task.task_id, "model": cfg.model_id,
                   "effort": cfg.effort, "max_rounds": cfg.max_rounds,
+                  "roles": ", ".join(f"{s.role}={s.model_id}/{s.effort}" for s in cfg.role_settings()),
                   "holdout": "yes (content never logged)" if task.holdout_tests else "no",
                   "runs_dir": run_dir}
         if state is not None and choice is not None:
             header["resume"] = f"{choice.value} {choice.name} (resume {state.resumes + 1})"
         logs = RunLogDir.create(self._logs_dir, redact=redact, previews=cfg.log_previews, header=header,
+                                settings=cfg.role_settings(),
                                 stream=(self._stream or sys.stdout) if cfg.stream_logs else None)
         self.last_logs_dir = logs.path
         run = _Run(run_id, task, self._llm or ClaudeCodeCLIClient(cfg),
@@ -312,7 +314,7 @@ class _Run:
             outcome=outcome, spec=self.spec, rounds=tuple(self.rounds), final_patch=self.patch,
             tests=self.tests, holdout=self.holdout, usage=self.usage,
             message_log=self.log.records, halt_reason=halt_reason, error=error,
-            resumes=self.resumes)
+            resumes=self.resumes, role_settings=self.cfg.role_settings())
 
     def _stop_actors(self) -> None:
         stopping = [ref.stop(block=False) for ref in self._refs.values()]

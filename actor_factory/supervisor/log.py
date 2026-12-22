@@ -18,11 +18,11 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, TextIO
 
-from actor_factory.schemas import MessageRecord, RunReport
+from actor_factory.schemas import MessageRecord, RoleSetting, RunReport
 
 __all__ = ["ROLES", "MessageLog", "Redactor", "RunLogDir"]
 
@@ -111,8 +111,9 @@ class RunLogDir:
     """The `./logs/<timestamp>/` folder of one run, plus the optional terminal stream."""
 
     def __init__(self, path: Path, *, redact: Redactor, stream: TextIO | None = None,
-                 previews: bool = False) -> None:
+                 previews: bool = False, settings: Iterable[RoleSetting] = ()) -> None:
         self.path = path
+        self._settings = {s.role: s for s in settings}
         self._redact = redact
         self._stream = stream
         self._previews = previews
@@ -125,7 +126,8 @@ class RunLogDir:
 
     @classmethod
     def create(cls, logs_dir: str | Path, *, redact: Redactor, stream: TextIO | None = None,
-               previews: bool = False, header: Mapping[str, Any] = {}) -> "RunLogDir":
+               previews: bool = False, header: Mapping[str, Any] = {},
+               settings: Iterable[RoleSetting] = ()) -> "RunLogDir":
         """Make `<logs_dir>/<YYYY-MM-DD_HH-MM-SS>/`; a suffix keeps runs in the same second apart."""
         base = Path(logs_dir).resolve()
         base.mkdir(parents=True, exist_ok=True)
@@ -139,7 +141,7 @@ class RunLogDir:
                 continue
         else:
             raise FileExistsError(f"too many runs in {base} at {stamp}")
-        log = cls(path, redact=redact, stream=stream, previews=previews)
+        log = cls(path, redact=redact, stream=stream, previews=previews, settings=settings)
         for key, value in header.items():
             log._write(f"# {key}: {redact(str(value))}", ())
         return log
@@ -177,6 +179,8 @@ class RunLogDir:
         event = {"seq": rec.seq, "ts": rec.ts, "round": rec.round_num, "actor": actor,
                  "from": rec.sender, "to": rec.recipient, "kind": rec.kind, "status": status,
                  "tokens": tokens, "duration_s": duration_s, "summary": summary}
+        if (setting := self._settings.get(actor)) is not None:
+            event |= {"model": setting.model_id, "effort": setting.effort}
         with (self.path / "events.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
 
@@ -192,6 +196,7 @@ class RunLogDir:
             "halt_reason": reason,
             "drift_reason": reason if report.outcome.value == "DRIFT_ESCALATED" else None,
             "rounds": len(report.rounds), "resumes": report.resumes,
+            "models": {s.role: {"model": s.model_id, "effort": s.effort} for s in report.role_settings},
             "holdout": (None if report.holdout is None
                         else {"ran": report.holdout.ran, "passed": report.holdout.passed}),
             "usage": {"llm_calls": usage.llm_calls, "total_tokens": usage.total_tokens,
