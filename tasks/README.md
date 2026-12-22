@@ -10,6 +10,7 @@ passes the holdout). Check them with `python -m actor_factory bench --check`.
 | Traps | billing_multi, breaker, leaderboard, orders_fsm, store_alias | Spec traps: ordering, rounding, state machines, aliasing. |
 | Hard | framing, lease_queue, tristate | Multi-file or subtle rules, written to be hard for both systems. |
 | High-variance | basket, ledger, patchkit, recur | **Kept because a single Haiku 5.5 (low effort) call failed them in screening.** |
+| Stress | inventory_race, log_compact, cow_tree | Concurrency (barrier races, TTL, idempotency keys), a three-module log with crash-safe compaction, and copy-on-write overlays with aliasing, tombstones and rollback. Not yet run against either system. |
 
 The high-variance set was picked because the baseline failed it, so it is biased against
 the baseline and is not a typical sample. Report it separately, and score it only on
