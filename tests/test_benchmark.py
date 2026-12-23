@@ -154,3 +154,15 @@ def test_baseline_is_single_pass_by_default_and_the_loop_is_selectable(tmp_path)
     assert repaired.rounds == 2 and repaired.outcome == "VERIFIED"
     with pytest.raises(ValueError):
         run_benchmark(dirs, llm=loop, baseline_max_rounds=0, **kw)
+
+
+def test_set_aside_runs_are_counted_and_called_out() -> None:
+    from dataclasses import replace
+
+    runs = [replace(bench_run(), tests_set_aside=True), bench_run(rep=1),
+            bench_run(system="single_agent_baseline"), bench_run(system="single_agent_baseline", rep=1)]
+    s = summarize(runs)
+    assert s["totals"]["actor_factory"]["tests_set_aside"] == 1
+    assert s["totals"]["single_agent_baseline"]["tests_set_aside"] == 0
+    assert "tests set aside before grading" in format_table(s) and "AF 1, baseline 0" in format_table(s)
+    assert "tests set aside" not in format_table(summarize([bench_run()]))

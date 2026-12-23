@@ -309,3 +309,20 @@ def test_loaded_task_round_trips_through_json(tmp_path):
     text = task.to_json()
     assert TaskInput.from_json(text) == task
     assert ContextBundle.from_json(task.context.to_json()) == task.context
+
+
+@pytest.mark.parametrize("name", [
+    "credentials.json", "secrets.yaml", "secrets.yml", ".npmrc", ".pypirc", "service-account.json",
+    "id_ecdsa", "id_ecdsa.pub", "prod.env", "Credentials.JSON", "PROD.ENV", "gcp-credentials.json",
+])
+def test_more_secret_file_names_are_skipped(name) -> None:
+    from actor_factory.inputs.ignore import file_ignore_reason
+
+    assert file_ignore_reason(name) == "possible secret file"
+
+
+@pytest.mark.parametrize("name", ["environment.py", "service.py", "keys.py", "config.json", "secret_santa.py"])
+def test_ordinary_files_are_not_mistaken_for_secrets(name) -> None:
+    from actor_factory.inputs.ignore import file_ignore_reason
+
+    assert file_ignore_reason(name) is None

@@ -329,3 +329,26 @@ def test_trim_output_never_exceeds_the_cap(max_lines: int) -> None:
 
 def test_trim_output_short_text_is_unchanged() -> None:
     assert trim_output("a\nb\n", 40) == "a\nb"
+
+
+def test_check_pytest_fails_fast_for_an_interpreter_without_pytest(tmp_path: Path) -> None:
+    from actor_factory.sandbox import SandboxError, check_pytest
+
+    fake = write(tmp_path / "python", "#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    check_pytest()                                       # the test interpreter has pytest
+    with pytest.raises(SandboxError, match="pytest is not importable"):
+        check_pytest(str(fake))
+
+
+def test_cli_stops_before_any_llm_call_when_pytest_is_missing(monkeypatch, capsys) -> None:
+    from actor_factory import cli
+    from actor_factory.sandbox import SandboxError
+
+    def missing(python: str = "") -> None:
+        raise SandboxError("pytest is not importable by x")
+
+    monkeypatch.setattr("actor_factory.sandbox.check_pytest", missing)
+    assert cli.main(["run", "--spec", "anything"]) == 2
+    assert cli.main(["bench", "--check"]) == 2
+    assert "pytest is not importable" in capsys.readouterr().err

@@ -138,3 +138,34 @@ def test_errored_run_is_not_presented_as_a_result() -> None:
 @pytest.mark.parametrize("outcome", list(RunOutcome))
 def test_every_outcome_renders(outcome) -> None:
     assert f">{outcome.value}</span>" in render(report(outcome=outcome))
+
+
+SET_ASIDE = TestRunResult(green=False, exit_code=1, passed=19, failed=1, errors=0, timed_out=False,
+                          duration_s=0.5, trimmed_traceback="FAILED tests/test_generated.py::test_wrong")
+HOLDOUT_OK = HoldoutResult(ran=True, passed=True, run=GREEN)
+
+
+def verified(*, last_run: TestRunResult, holdout: HoldoutResult | None) -> RunReport:
+    rnd = RoundRecord(1, "a" * 64, last_run, CheckerVerdict(Verdict.PASS, None, "R1 holds."), Route.TO_GRADER)
+    return report(outcome=RunOutcome.VERIFIED, rounds=(rnd,), holdout=holdout, halt_reason=None)
+
+
+@pytest.mark.parametrize("last_run, holdout, expected", [
+    (GREEN, HOLDOUT_OK, ()),
+    (SET_ASIDE, HOLDOUT_OK, ("were set aside",)),
+    (GREEN, None, ("No holdout tests were run",)),
+    (SET_ASIDE, None, ("were set aside", "No holdout tests were run")),
+])
+def test_a_caveated_verified_is_flagged_and_never_shown_as_plain_good(last_run, holdout, expected) -> None:
+    from actor_factory.grading import result_caveats
+
+    r = verified(last_run=last_run, holdout=holdout)
+    caveats = result_caveats(r)
+    assert len(caveats) == len(expected)
+    assert all(e in c for e, c in zip(expected, caveats, strict=True))
+    html = render(r)
+    badge = re.search(r"<span class='badge (\w+)'>VERIFIED</span>", html).group(1)
+    assert badge == ("warn" if expected else "good")
+    assert ("Read with care" in html) is bool(expected)
+    for e in expected:
+        assert e in html
