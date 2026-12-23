@@ -21,13 +21,13 @@ Actor Factory is a single-machine Python prototype for code repair and feature i
 | 1. Skeleton, schemas, input loading, sandbox | done |
 | 2. Actors, Supervisor, guardrails, routing | done |
 | 3. Holdout grader, HTML report, `run` / `resume`, always-on logging | done |
-| 4. Matched baseline and benchmark | baseline, `bench` runner and 16 tasks in place; full run pending |
+| 4. Matched baseline and benchmark | baseline, `bench` runner and 19 tasks in place; full run pending |
 
 The test suite uses a fake LLM only: `uv run --extra dev pytest`.
 
 ## Usage
 
-Requires Python 3.12+, [uv](https://docs.astral.sh/uv/), and a logged-in Claude Code CLI for real runs.
+Requires Python 3.12+, [uv](https://docs.astral.sh/uv/), and a logged-in Claude Code CLI for real runs. pytest is a runtime dependency, and `run`, `resume` and `bench` check that it imports before making any LLM call.
 
 ```bash
 uv run python -m actor_factory                       # print the pinned run defaults
@@ -51,6 +51,11 @@ A run writes `runs/<run_id>/` (`report.json`, `report.html`, `state.json`, the m
 
 Only scored runs count in metrics (`RunReport.is_scored`): errored runs, timeouts included, and resumed runs are left out.
 
+**Reading `VERIFIED`.** It means the Logic Checker passed the code against the frozen tests and, when a holdout was given, the holdout passed too. Two cases weaken it, and both are flagged wherever the outcome is shown (a "Read with care" box in `report.html`, `caveat:` lines after `run`, `tests_set_aside` in bench results):
+
+- **Tests set aside.** The Logic Checker may set aside up to 10% of the generated tests as contradicting the spec, and the run then goes to grading with those tests still failing.
+- **No holdout.** Without `--holdout` (or a task's `holdout/`), nothing hidden checks the result, so it rests on the run's own tests and the Logic Checker only.
+
 ## Benchmark
 
 ```bash
@@ -65,10 +70,18 @@ The baseline makes a strict single pass by default (`--baseline-single-pass`): o
 
 `bench` loads each task once and gives the same `TaskInput` to both systems. Results go to `reports/bench/<timestamp>/`:
 
-- `results.json`: one row per run, with `holdout_passed`, `wrong_but_green`, `rounds`, `tokens`, `wall_clock_s`, `timeout` and `error`.
+- `results.json`: one row per run, with `holdout_passed`, `wrong_but_green`, `tests_set_aside`, `rounds`, `tokens`, `wall_clock_s`, `timeout` and `error`.
 - `summary.json` and `summary.md`: per-task and total figures, and paired AF wins and losses by repetition.
 
 Each task in `tasks/<task_id>/` has a `spec.md`, optional `interface.py` and `inputs/`, `holdout/test_holdout.py` and a `reference/` solution. `holdout/` and `reference/` are never loaded into an agent's context. See `tasks/README.md` for where the tasks came from.
+
+## Safety and isolation
+
+**The pytest sandbox is not a security boundary.** Generated code and generated tests run as your user, on your machine, with your network and filesystem access. The sandbox only gives each run a scratch copy of the workspace, a minimal environment (no API keys or `PYTEST_ADDOPTS`), plugin autoloading off and a hard timeout that kills the process group. Run it only on code and specs you trust, ideally in a throwaway VM or container; see [docs/ROADMAP.md](docs/ROADMAP.md) for planned container isolation.
+
+- Directory inputs skip likely secret files (`.env`, `*.env`, `*.pem`, `*.key`, `id_rsa*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `credentials.json`, `secrets.yaml`, `service-account*.json` and similar; see `actor_factory/inputs/ignore.py`). A file named explicitly with `--input` is always loaded.
+- Role calls run `claude -p` with no tools, no MCP servers and no saved session, so the models cannot touch your files directly; only the sandbox runs their code.
+- `runs/`, `logs/` and `reports/` are git-ignored. `logs/` and `report.html` redact secrets and holdout text, but `runs/<run_id>/payloads/`, `state.json` and `workspace/` keep full content, unredacted, because `resume` needs it. Don't share a `runs/` folder without reading it first.
 
 ## Repository layout
 
@@ -86,6 +99,6 @@ actor_factory/
 ├── report/          # self-contained HTML run report with the drift UI
 ├── baseline/        # SingleAgentBaseline
 └── benchmark/       # runner, summary and task checks behind `bench`
-tasks/               # 16 benchmark tasks
+tasks/               # 19 benchmark tasks
 tests/               # pytest suite (fake LLM only)
 ```
