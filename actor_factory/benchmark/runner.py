@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 from actor_factory.actors import LLMClient
 from actor_factory.baseline import SingleAgentBaseline
-from actor_factory.grading import HoldoutGrader
+from actor_factory.grading import HoldoutGrader, tests_set_aside
 from actor_factory.inputs import load_task
 from actor_factory.inputs.loader import TASK_HOLDOUT, TASK_SPEC
 from actor_factory.sandbox import temporary_workspace
@@ -54,6 +54,7 @@ class BenchRun:
     wall_clock_s: float
     timeout: bool                          # an LLM call ran out of time (the run is not scored)
     error: str | None
+    tests_set_aside: bool = False          # graded although some of its own tests failed (Checker set aside)
 
     @classmethod
     def from_report(cls, report: RunReport, rep: int) -> "BenchRun":
@@ -65,7 +66,8 @@ class BenchRun:
                    rounds=len(report.rounds), tokens=report.usage.total_tokens,
                    wall_clock_s=round(report.usage.wall_clock_s, 3),
                    timeout=bool(report.error and report.error.startswith(_TIMEOUT_ERRORS)),
-                   error=report.error)
+                   error=report.error,
+                   tests_set_aside=bool(report.rounds) and tests_set_aside(report.rounds[-1]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +173,7 @@ def _stats(runs: Sequence[BenchRun]) -> dict[str, Any]:
         "verified": sum(r.outcome == RunOutcome.VERIFIED.value for r in scored),
         "holdout_passed": sum(r.holdout_passed is True for r in scored),
         "wrong_but_green": sum(r.wrong_but_green for r in scored),
+        "tests_set_aside": sum(r.tests_set_aside for r in scored),
         "timeouts": sum(r.timeout for r in runs),
         "errors": sum(r.error is not None for r in runs),
         "median_rounds": median([r.rounds for r in scored]),
@@ -201,6 +204,11 @@ def format_table(summary: dict[str, Any]) -> str:
             _num(af, "wrong_but_green"), _num(base, "wrong_but_green"), _num(af, "timeouts"),
             _num(base, "timeouts"), _num(af, "median_tokens"), _num(base, "median_tokens"),
             _num(af, "median_wall_clock_s"), _num(base, "median_wall_clock_s")]) + " |")
+    af, base = summary["totals"].get("actor_factory", {}), summary["totals"].get("single_agent_baseline", {})
+    if af.get("tests_set_aside") or base.get("tests_set_aside"):
+        lines.append(f"\ntests set aside before grading (scored runs; a VERIFIED among them did not pass "
+                     f"its whole own suite): AF {af.get('tests_set_aside', 0)}, "
+                     f"baseline {base.get('tests_set_aside', 0)}")
     for name in ("pairs_all", "pairs_scored"):
         p = summary[name]
         lines.append(f"\n{name}: AF wins {p['af_wins']}, AF loses {p['af_loses']}, "

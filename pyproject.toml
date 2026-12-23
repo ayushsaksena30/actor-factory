@@ -4,10 +4,11 @@ version = "0.1.0"
 description = "Role-isolated code repair and verification on Pykka actors, compared against a single-agent baseline."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["pykka>=4.0"]
+# pytest is a runtime dependency: every run grades code in a pytest sandbox.
+dependencies = ["pykka>=4.0", "pytest>=8"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest>=8"]
 
 [build-system]
 requires = ["setuptools>=68"]

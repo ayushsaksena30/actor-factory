@@ -117,6 +117,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _bench(args)
     from actor_factory.supervisor import ResumeError, SupervisorController   # keeps --help fast
 
+    if not _pytest_ready():
+        return 2
     controller = SupervisorController(runs_dir=args.runs_dir, logs_dir=args.logs_dir)
     try:
         if args.command == "resume":
@@ -131,6 +133,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     status = "error, not scored" if report.error else report.outcome.value
     logs = f" · logs: {controller.last_logs_dir}" if controller.last_logs_dir else ""
+    if not report.error:                       # before the result line, which stays last
+        from actor_factory.grading import result_caveats
+        for caveat in result_caveats(report):
+            print(f"caveat: {caveat}")
     print(f"{report.task_id}: {status}{logs} · report: {controller.last_report_path}")
     return 1 if report.error else 0
 
@@ -147,6 +153,8 @@ def _bench(args: argparse.Namespace) -> int:
         dirs = discover_tasks(args.tasks_dir, args.task)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not _pytest_ready():
         return 2
     if args.check:
         checks = check_tasks(dirs, cfg)
@@ -166,7 +174,8 @@ def _bench(args: argparse.Namespace) -> int:
 
     def show(run) -> None:
         status = f"error: {run.error}" if run.error else (
-            f"{run.outcome}, holdout {'passed' if run.holdout_passed else 'failed'}")
+            f"{run.outcome}, holdout {'passed' if run.holdout_passed else 'failed'}"
+            f"{', own tests set aside' if run.tests_set_aside else ''}")
         print(f"  {run.task_id} [{run.system}] rep {run.rep}: {status}", flush=True)
 
     try:
@@ -184,6 +193,18 @@ def _bench(args: argparse.Namespace) -> int:
 
 
 SYSTEMS_DEFAULT = ("actor_factory", "single_agent_baseline")
+
+
+def _pytest_ready() -> bool:
+    """Every run grades in a pytest sandbox; check pytest before spending tokens."""
+    from actor_factory.sandbox import SandboxError, check_pytest
+
+    try:
+        check_pytest()
+    except SandboxError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 def _load(args: argparse.Namespace) -> TaskInput:

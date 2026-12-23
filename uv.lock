@@ -8,6 +8,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "pykka" },
+    { name = "pytest" },
 ]
 
 [package.optional-dependencies]
@@ -18,7 +19,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "pykka", specifier = ">=4.0" },
-    { name = "pytest", marker = "extra == 'dev'" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
 ]
 provides-extras = ["dev"]
 

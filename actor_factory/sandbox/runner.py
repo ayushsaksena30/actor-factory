@@ -52,6 +52,7 @@ from actor_factory.sandbox.workspace import (
 __all__ = [
     "DEFAULT_TEST_PATH",
     "SandboxError",
+    "check_pytest",
     "SandboxRunner",
     "PytestSandboxRunner",
     "CollectionResult",
@@ -334,6 +335,12 @@ class _Scratch:
 
     def __exit__(self, *exc: object) -> None:
         shutil.rmtree(self.base, ignore_errors=True)
+
+
+def check_pytest(python: str = sys.executable) -> None:
+    """Raise `SandboxError` if `python` can't import pytest. Call it before any
+    LLM call, so a missing pytest costs nothing instead of a whole run."""
+    _ensure_pytest(python)
 
 
 @cache

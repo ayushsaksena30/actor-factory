@@ -6,6 +6,7 @@ from actor_factory.sandbox.runner import (
     PytestSandboxRunner,
     SandboxError,
     SandboxRunner,
+    check_pytest,
     minimal_env,
     trim_output,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "PytestSandboxRunner",
     "SandboxError",
     "SandboxRunner",
+    "check_pytest",
     "minimal_env",
     "trim_output",
     "WORKSPACE_MARKER",

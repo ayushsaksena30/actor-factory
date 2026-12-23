@@ -10,10 +10,15 @@ from collections.abc import Callable, Mapping
 from html import escape
 from typing import Any
 
-from actor_factory.grading import tests_passed
+from actor_factory.grading import result_caveats, tests_passed, tests_set_aside
 from actor_factory.report.choices import CHOICES, blocked_reason
 from actor_factory.schemas import (
-    HoldoutResult, Route, RoundRecord, RunOutcome, RunReport, TestRunResult, Verdict,
+    HoldoutResult,
+    RoundRecord,
+    RunOutcome,
+    RunReport,
+    TestRunResult,
+    Verdict,
 )
 
 __all__ = ["ReportExporter"]
@@ -34,7 +39,9 @@ class ReportExporter:
 
     def __init__(self, redact: Callable[[str], str] | None = None) -> None:
         if redact is None:
-            from actor_factory.supervisor.log import Redactor   # supervisor imports this package
+            from actor_factory.supervisor.log import (
+                Redactor,  # supervisor imports this package
+            )
             redact = Redactor()
         self._redact = redact
 
@@ -74,8 +81,9 @@ class ReportExporter:
     def _header(self, r: RunReport) -> str:
         tone, meaning = _MEANING[r.outcome]
         label = r.outcome.value
-        if r.rounds and _set_aside(r.rounds[-1]):
-            meaning += " Failing tests that contradict the spec were set aside, see the reason below."
+        caveats = result_caveats(r)
+        if caveats and tone == "good":
+            tone = "warn"                      # a caveated VERIFIED must not look unconditional
         if r.error is not None:
             tone, label = "bad", "ERROR"
             meaning = "An actor or the infrastructure failed, so this run has no result and isn't scored."
@@ -89,6 +97,9 @@ class ReportExporter:
             facts.append(("Resumed", f"{r.resumes} time(s) by a person; not scored"))
         why = "".join(f"<p><b>{name}:</b> {self._t(text)}</p>" for name, text in
                       (("Reason", r.halt_reason), ("Error", r.error)) if text)
+        if caveats and r.error is None:
+            why = ("<div class='caveats'><b>Read with care:</b><ul>"
+                   + "".join(f"<li>{self._t(c)}</li>" for c in caveats) + "</ul></div>" + why)
         rows = "".join(f"<dt>{k}</dt><dd>{self._t(v)}</dd>" for k, v in facts)
         return (f"<header><h1>{self._t(r.task_id)}</h1>"
                 f"<p><span class='badge {tone}'>{label}</span> {meaning}</p>{why}<dl>{rows}</dl></header>")
@@ -117,7 +128,7 @@ class ReportExporter:
     def _round(self, x: RoundRecord) -> str:
         ok = x.run is not None and tests_passed(x.run)
         tone = ("good" if ok and x.verdict is not None and x.verdict.verdict is Verdict.PASS
-                else "bad" if x.run is not None and not _set_aside(x) else "warn")
+                else "bad" if x.run is not None and not tests_set_aside(x) else "warn")
         verdict = "no verdict"
         if x.verdict is not None:
             target = f" ({x.verdict.target.value})" if x.verdict.target else ""
@@ -174,11 +185,6 @@ class ReportExporter:
                 + self._details(f"{len(rows)} messages", table, is_open=bool(payloads)) + "</section>")
 
 
-def _set_aside(x: RoundRecord) -> bool:
-    """The round went on to grading although some of its tests failed."""
-    return x.route is Route.TO_GRADER and x.run is not None and not tests_passed(x.run)
-
-
 def _run(run: TestRunResult | None) -> str:
     if run is None:
         return "not run"
@@ -203,7 +209,7 @@ _HEAD = """<!DOCTYPE html>
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
 main{max-width:960px;margin:0 auto;padding:24px 16px}h1{margin:0;font-size:24px;overflow-wrap:anywhere}h2{margin:0 0 12px;font-size:18px}h3{margin:12px 0 4px;font-size:15px}
 header,section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:20px;margin-bottom:16px}
-.badge{display:inline-block;border:1px solid;border-radius:4px;padding:1px 8px;font-weight:700}.good{--tone:var(--good)}.warn{--tone:var(--warn)}.bad{--tone:var(--bad)}.badge{color:var(--tone)}.muted{color:var(--dim)}
+.badge{display:inline-block;border:1px solid;border-radius:4px;padding:1px 8px;font-weight:700}.good{--tone:var(--good)}.warn{--tone:var(--warn)}.bad{--tone:var(--bad)}.badge{color:var(--tone)}.muted{color:var(--dim)}.caveats{border-left:4px solid var(--warn);padding:2px 10px;margin:8px 0}.caveats ul{margin:4px 0}
 dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 16px;margin:8px 0}dt{color:var(--dim)}dd{margin:0;overflow-wrap:anywhere}
 .choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:12px}.choice{border:1px solid var(--line);border-radius:6px;padding:12px 16px}.choice h3{margin-top:0}.choice p{margin:4px 0}
 .cmd{display:block;margin:8px 0;padding:8px;background:var(--bg);border-radius:4px;overflow-wrap:anywhere;user-select:all}

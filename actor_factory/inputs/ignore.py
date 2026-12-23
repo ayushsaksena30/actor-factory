@@ -26,9 +26,14 @@ IGNORED_FILE_SUFFIXES: Final = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".tif", ".tiff", ".psd",
 })
 
-# Context is sent to the Anthropic API, so likely secret files are never loaded
+# Context is sent to Claude (via `claude -p`), so likely secret files are never loaded
 # from a directory walk. (Not in the LLD list; added as a safety default.)
-SECRET_FILE_GLOBS: Final = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", ".netrc")
+SECRET_FILE_GLOBS: Final = (
+    ".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", ".netrc", ".npmrc", ".pypirc",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
+    "credentials.json", "*credentials*.json", "service-account*.json", "*service_account*.json",
+    "secrets.yaml", "secrets.yml", "*secrets*.yaml", "*secrets*.yml", "secrets.json",
+)
 
 
 def dir_ignore_reason(name: str) -> str | None:
@@ -40,7 +45,7 @@ def dir_ignore_reason(name: str) -> str | None:
 
 def file_ignore_reason(name: str) -> str | None:
     """Reason to skip a file found during a walk, or None to load it."""
-    if any(fnmatch.fnmatchcase(name, g) for g in SECRET_FILE_GLOBS):
+    if any(fnmatch.fnmatchcase(name.lower(), g) for g in SECRET_FILE_GLOBS):   # globs are lower case
         return "possible secret file"
     if name in IGNORED_FILE_NAMES or Path(name).suffix.lower() in IGNORED_FILE_SUFFIXES:
         return "ignored file type"

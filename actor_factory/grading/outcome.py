@@ -5,9 +5,16 @@ Pure functions, shared by the Supervisor and the single-agent baseline.
 
 import re
 
-from actor_factory.schemas import HoldoutResult, Route, RunOutcome, TestRunResult
+from actor_factory.schemas import (
+    HoldoutResult,
+    RoundRecord,
+    Route,
+    RunOutcome,
+    RunReport,
+    TestRunResult,
+)
 
-__all__ = ["classify_outcome", "failed_tests", "tests_passed"]
+__all__ = ["classify_outcome", "failed_tests", "result_caveats", "tests_passed", "tests_set_aside"]
 
 _FAILED = re.compile(r"^FAILED \S+?\.py::(?:\w+::)*(\w+)", re.MULTILINE)
 
@@ -44,3 +51,23 @@ def classify_outcome(route: Route | None, holdout: HoldoutResult | None) -> RunO
             return RunOutcome.DRIFT_ESCALATED if holdout_passed else RunOutcome.GENUINE_FAILURE
         case _:
             raise ValueError(f"{route} does not end a run")
+
+
+def tests_set_aside(round_: RoundRecord) -> bool:
+    """The round went on to grading although some of its own tests failed,
+    because the Logic Checker set them aside as contradicting the spec."""
+    return round_.route is Route.TO_GRADER and round_.run is not None and not tests_passed(round_.run)
+
+
+def result_caveats(report: RunReport) -> tuple[str, ...]:
+    """Plain-language limits on what the outcome proves, so a VERIFIED (or any
+    other outcome) isn't read as more than it is. Empty when there are none."""
+    caveats = []
+    last = report.rounds[-1] if report.rounds else None
+    if last is not None and tests_set_aside(last):
+        caveats.append(f"{last.run.failed} failing test(s) of the run's own suite were set aside as "
+                       "contradicting the spec before grading, so not every generated test passed.")
+    if report.holdout is None or not report.holdout.ran:
+        caveats.append("No holdout tests were run, so this result rests on the run's own tests "
+                       "and the Logic Checker only.")
+    return tuple(caveats)
