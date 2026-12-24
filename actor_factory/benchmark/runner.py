@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from actor_factory.actors import LLMClient
 from actor_factory.baseline import SingleAgentBaseline
+from actor_factory.benchmark.html import render_benchmark_html
 from actor_factory.grading import HoldoutGrader, tests_set_aside
 from actor_factory.inputs import load_task
 from actor_factory.inputs.loader import TASK_HOLDOUT, TASK_SPEC
@@ -228,8 +229,10 @@ def _num(stats: dict[str, Any], key: str) -> str:
 
 
 def write_results(out_dir: str | Path, runs: Sequence[BenchRun], summary: dict[str, Any],
-                  *, config: RunConfig, baseline_max_rounds: int = 1) -> Path:
-    """results.json (every run), summary.json and summary.md in `out_dir`."""
+                  *, config: RunConfig, baseline_max_rounds: int = 1,
+                  runs_dir: str | Path | None = None) -> Path:
+    """results.json (every run), summary.json, summary.md and report.html in
+    `out_dir`. With `runs_dir`, report.html links each run's own report.html."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     meta = {"created": time.strftime("%Y-%m-%dT%H:%M:%S"), "model": config.model_id,
@@ -244,6 +247,8 @@ def write_results(out_dir: str | Path, runs: Sequence[BenchRun], summary: dict[s
     settings = ", ".join(f"{k}={v}" for k, v in meta.items())
     (out / "summary.md").write_text(f"# Benchmark summary\n\n{settings}\n\n{format_table(summary)}\n",
                                     encoding="utf-8")
+    (out / "report.html").write_text(
+        render_benchmark_html(meta, summary, runs, out_dir=out, runs_dir=runs_dir), encoding="utf-8")
     return out
 
 

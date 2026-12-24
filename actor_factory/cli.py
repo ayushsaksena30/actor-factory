@@ -145,7 +145,7 @@ def _bench(args: argparse.Namespace) -> int:
     import time
 
     from actor_factory.benchmark import (
-        check_tasks, discover_tasks, format_table, run_benchmark, summarize, write_results,
+        check_tasks, discover_tasks, format_terminal_table, run_benchmark, summarize, write_results,
     )
 
     try:
@@ -186,9 +186,10 @@ def _bench(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     summary = summarize(runs)
-    write_results(out, runs, summary, config=cfg, baseline_max_rounds=baseline_rounds)
-    print(format_table(summary))
-    print(f"results: {out}")
+    write_results(out, runs, summary, config=cfg, baseline_max_rounds=baseline_rounds,
+                  runs_dir=args.runs_dir)
+    print(format_terminal_table(summary))
+    print(f"results: {out} · report: {out / 'report.html'}")
     return 0
 
 
