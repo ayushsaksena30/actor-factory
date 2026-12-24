@@ -3,6 +3,7 @@
 FakeLLMClient only; no CLI or API calls.
 """
 
+import io
 import json
 import re
 from dataclasses import replace
@@ -14,7 +15,12 @@ from actor_factory import cli
 from actor_factory.actors import FakeLLMClient, LLMError
 from actor_factory.schemas import RunConfig, RunOutcome, SpecSource, TaskInput
 from actor_factory.supervisor import SupervisorController
-from actor_factory.supervisor.log import ROLES, Redactor
+from actor_factory.supervisor.log import (
+    ROLE_COLORS,
+    ROLES,
+    Redactor,
+    stream_supports_color,
+)
 
 SECRET = "sk-ant-api03-very-secret-value-123456"
 GOOD = "def add(a, b):\n    return a + b\n"
@@ -204,3 +210,113 @@ def test_cli_run_streams_only_with_the_flag(in_tmp, monkeypatch, capsys, flag) -
     assert out[-1].startswith(f"add: VERIFIED · logs: {in_tmp.resolve() / 'logs'}/")
     assert any("[BUILDER    ]" in ln for ln in out) is bool(flag)
     assert len(list((in_tmp / "logs").iterdir())) == 1
+
+
+# -- ANSI colour on the live stream -------------------------------------------
+
+ESC = "\x1b"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class Tty(io.StringIO):
+    """A captured stream that claims to be a terminal."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def stream_run(in_tmp: Path, stream: io.StringIO, llm: FakeLLMClient | None = None):
+    controller = SupervisorController(llm or fake(), runs_dir=in_tmp / "runs", stream=stream)
+    report = controller.run_task(task(stream_logs=True, log_previews=True))
+    return report, controller.last_logs_dir
+
+
+@pytest.fixture
+def color_env(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+
+@pytest.mark.parametrize("environ, tty, expected", [
+    ({"TERM": "xterm"}, True, True),
+    ({"TERM": "xterm"}, False, False),                        # pipe or file
+    ({"TERM": "xterm", "NO_COLOR": "1"}, True, False),
+    ({"TERM": "xterm", "NO_COLOR": ""}, True, False),         # set at all means no colour
+    ({"TERM": "dumb"}, True, False),
+    ({}, True, True),
+])
+def test_stream_supports_color(environ, tty, expected) -> None:
+    stream = Tty() if tty else io.StringIO()
+    assert stream_supports_color(stream, environ) is expected
+    assert stream_supports_color(None, environ) is False
+
+
+def test_stream_supports_color_tolerates_odd_streams() -> None:
+    closed = io.StringIO()
+    closed.close()                                          # isatty() raises ValueError
+    assert stream_supports_color(closed, {}) is False
+    assert stream_supports_color(object(), {}) is False      # no isatty at all
+
+
+def test_non_tty_stream_is_plain(in_tmp, color_env) -> None:
+    stream = io.StringIO()
+    _, log_dir = stream_run(in_tmp, stream)
+    out = stream.getvalue()
+    assert ESC not in out and "[BUILDER    ] -> builder.build()" in out
+    assert out == (log_dir / "run.log").read_text("utf-8")
+
+
+def test_no_color_keeps_a_tty_stream_plain(in_tmp, color_env, monkeypatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    stream = Tty()
+    _, log_dir = stream_run(in_tmp, stream)
+    assert ESC not in stream.getvalue()
+    assert stream.getvalue() == (log_dir / "run.log").read_text("utf-8")
+
+
+def test_dumb_terminal_stays_plain(in_tmp, color_env, monkeypatch) -> None:
+    monkeypatch.setenv("TERM", "dumb")
+    stream = Tty()
+    stream_run(in_tmp, stream)
+    assert ESC not in stream.getvalue()
+
+
+def test_tty_stream_gets_role_colours_dividers_and_markers(in_tmp, color_env) -> None:
+    stream = Tty()
+    _, log_dir = stream_run(in_tmp, stream)
+    out = stream.getvalue()
+    for role, code in ROLE_COLORS.items():
+        assert f"{ESC}[{code}m[{role.upper():<11}]{ESC}[0m" in out, role
+    assert len(set(ROLE_COLORS.values())) == len(ROLE_COLORS)           # all distinct
+    assert f"{ESC}[2m──────────── Round 2 ────────────{ESC}[0m" in out    # dim divider
+    assert f"{ESC}[1mDONE{ESC}[0m {ESC}[1;32mVERIFIED{ESC}[0m" in out
+    assert re.search(rf"{ESC}\[2m┆ prompt: |{ESC}\[2m {{28}}┆ prompt: ", out)  # dim previews
+
+    # Strip the colour and it is exactly run.log: same lines, same redaction.
+    assert ANSI.sub("", out) == (log_dir / "run.log").read_text("utf-8")
+    assert SECRET not in out and "HOLDOUT_MARK" not in out and "[redacted]" in out
+
+
+def test_tty_error_line_is_marked(in_tmp, color_env) -> None:
+    stream = Tty()
+    stream_run(in_tmp, stream, fake(builder=[LLMError("login expired")]))
+    out = stream.getvalue()
+    assert f"{ESC}[1;31m!!{ESC}[0m{ESC}[31m LLMError: login expired" in out
+    assert f"{ESC}[1;31mGENUINE_FAILURE{ESC}[0m · NOT SCORED" in out
+
+
+def test_persisted_logs_never_contain_escape_codes(in_tmp, color_env) -> None:
+    """A colour stream, and an LLM reply that itself carries escape codes."""
+    sneaky = build(GOOD, f"{ESC}[31mfixed{ESC}[0m {ESC}]0;title\x07done")
+    stream = Tty()
+    report, log_dir = stream_run(in_tmp, stream, fake(builder=[build(BAD), sneaky]))
+    assert report.outcome is RunOutcome.VERIFIED and ESC in stream.getvalue()
+    files = {p.relative_to(log_dir).as_posix(): p.read_text("utf-8")
+             for p in log_dir.rglob("*") if p.is_file()}
+    assert {"run.log", "events.jsonl", "summary.json", "agents/builder.log"} <= files.keys()
+    for name, text in files.items():
+        assert ESC not in text and "\\u001b" not in text, name
+    assert "fixed done" in files["run.log"]                     # text kept, codes gone
+    # The stream shows the reply's text but none of its own escape codes.
+    reply = next(ln for ln in stream.getvalue().splitlines() if "fixed done" in ln)
+    assert "]0;title" not in reply and f"{ESC}[31mfixed" not in reply

@@ -12,6 +12,12 @@ plus one file per large payload. Every record can also be mirrored to a
 The same lines go to the terminal only when `RunConfig.stream_logs` is set.
 Summaries and previews pass through a `Redactor` first, so holdout test lines
 and secret environment values never reach the console or these files.
+
+On a colour terminal the stream gets docker-compose-style ANSI colours: one
+per role tag, dim round dividers, and marked error and DONE lines. Colour is
+used only when the stream is a TTY, `NO_COLOR` is unset and `TERM` isn't
+`dumb`. The files never contain escape codes: they are always written plain,
+and escape sequences already present in summaries are stripped first.
 """
 
 import json
@@ -24,7 +30,7 @@ from typing import Any, TextIO
 
 from actor_factory.schemas import MessageRecord, RoleSetting, RunReport
 
-__all__ = ["ROLES", "MessageLog", "Redactor", "RunLogDir"]
+__all__ = ["ROLES", "MessageLog", "Redactor", "RunLogDir", "stream_supports_color"]
 
 ROLES = ("supervisor", "planner", "builder", "tester", "checker", "sandbox", "grader")
 TAG_WIDTH = 11
@@ -33,6 +39,37 @@ PREVIEW_CHARS = 140
 _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", re.I)
 _SHARED_PREFIXES = ("import ", "from ", "def ", "async def ", "class ", "@", "#")
 _SECRET_SHAPE = re.compile(r"\b(?:sk-ant-[\w-]{8,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,})")
+
+# Live-stream colours (SGR codes). The grader uses a 256-colour orange so that
+# seven roles stay distinct without red, which is kept for errors.
+ROLE_COLORS = {
+    "supervisor": "1", "planner": "35", "builder": "36", "tester": "33",
+    "checker": "34", "sandbox": "32", "grader": "38;5;208",
+}
+_DIM, _BOLD, _RED, _GREEN, _YELLOW, _RESET = "2", "1", "1;31", "1;32", "1;33", "\x1b[0m"
+_ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])?")
+# The same sequences as they appear inside JSON-encoded previews.
+_JSON_ESCAPES = re.compile(r"\\u001[bB](?:\[[0-?]*[ -/]*[@-~]|\][^\\]*(?:\\u0007)?)?")
+_TAGGED = re.compile(r"^(\[\d\d:\d\d:\d\d\] \[R\d+\] )\[([A-Z ]+)\] (.*)$")
+
+
+def stream_supports_color(stream: TextIO | None, environ: Mapping[str, str] | None = None) -> bool:
+    """True only for a TTY stream with `NO_COLOR` unset and `TERM` not `dumb`."""
+    env = os.environ if environ is None else environ
+    if stream is None or "NO_COLOR" in env or env.get("TERM") == "dumb":
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):        # no isatty, or a closed stream
+        return False
+
+
+def _sgr(code: str, text: str) -> str:
+    return f"\x1b[{code}m{text}{_RESET}"
+
+
+def _strip_escapes(text: str) -> str:
+    return _JSON_ESCAPES.sub("", _ESCAPES.sub("", text))
 
 
 class MessageLog:
@@ -111,8 +148,11 @@ class RunLogDir:
     """The `./logs/<timestamp>/` folder of one run, plus the optional terminal stream."""
 
     def __init__(self, path: Path, *, redact: Redactor, stream: TextIO | None = None,
-                 previews: bool = False, settings: Iterable[RoleSetting] = ()) -> None:
+                 previews: bool = False, settings: Iterable[RoleSetting] = (),
+                 color: bool | None = None) -> None:
+        """`color=None` decides by `stream_supports_color(stream)`; files are always plain."""
         self.path = path
+        self._color = stream_supports_color(stream) if color is None else color and stream is not None
         self._settings = {s.role: s for s in settings}
         self._redact = redact
         self._stream = stream
@@ -127,7 +167,7 @@ class RunLogDir:
     @classmethod
     def create(cls, logs_dir: str | Path, *, redact: Redactor, stream: TextIO | None = None,
                previews: bool = False, header: Mapping[str, Any] = {},
-               settings: Iterable[RoleSetting] = ()) -> "RunLogDir":
+               settings: Iterable[RoleSetting] = (), color: bool | None = None) -> "RunLogDir":
         """Make `<logs_dir>/<YYYY-MM-DD_HH-MM-SS>/`; a suffix keeps runs in the same second apart."""
         base = Path(logs_dir).resolve()
         base.mkdir(parents=True, exist_ok=True)
@@ -141,7 +181,8 @@ class RunLogDir:
                 continue
         else:
             raise FileExistsError(f"too many runs in {base} at {stamp}")
-        log = cls(path, redact=redact, stream=stream, previews=previews, settings=settings)
+        log = cls(path, redact=redact, stream=stream, previews=previews, settings=settings,
+                  color=color)
         for key, value in header.items():
             log._write(f"# {key}: {redact(str(value))}", ())
         return log
@@ -170,7 +211,7 @@ class RunLogDir:
                 t["tokens"] += tokens or 0
                 t["duration_s"] += duration_s or 0.0
 
-        summary = self._redact(rec.summary)
+        summary = _strip_escapes(self._redact(rec.summary))
         roles = {actor, rec.sender, rec.recipient} & set(ROLES)
         self._write(self._line(rec.ts, rec.round_num, actor, f"{arrow} {summary}"), roles)
         if self._previews and preview:
@@ -225,14 +266,37 @@ class RunLogDir:
         return f"[{clock}] [R{round_num}] [{actor.upper():<{TAG_WIDTH}}] {text}"
 
     def _preview(self, text: str) -> str:
-        flat = self._redact(" ".join(text.split()))
+        flat = _strip_escapes(self._redact(" ".join(text.split())))
         return flat if len(flat) <= PREVIEW_CHARS else flat[:PREVIEW_CHARS - 1] + "…"
 
+    def _paint(self, line: str) -> str:
+        """The ANSI-coloured terminal form of one plain log line."""
+        if line.startswith("─"):
+            return _sgr(_DIM, line)                              # round divider
+        if line.startswith("#") or "┆ " in line:
+            return _sgr(_DIM, line)                              # header and previews
+        m = _TAGGED.match(line)
+        if m is None:
+            return line
+        prefix, tag, text = m.groups()
+        code = ROLE_COLORS.get(tag.strip().lower(), "")
+        painted_tag = _sgr(code, f"[{tag}]") if code else f"[{tag}]"
+        if text.startswith("!! "):
+            text = _sgr(_RED, "!!") + _sgr("31", text[2:])
+        elif text.startswith("DONE "):
+            outcome, _, rest = text[5:].partition(" ")
+            mark = _GREEN if outcome == "VERIFIED" else _YELLOW
+            if "NOT SCORED" in rest:
+                mark = _RED
+            text = _sgr(_BOLD, "DONE") + " " + _sgr(mark, outcome) + (" " + rest if rest else "")
+        return f"{_sgr(_DIM, prefix.rstrip())} {painted_tag} {text}"
+
     def _write(self, line: str, roles: Any) -> None:
+        line = _strip_escapes(line)
         with (self.path / "run.log").open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         for role in roles:
             with (self.path / "agents" / f"{role}.log").open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         if self._stream is not None:
-            print(line, file=self._stream, flush=True)
+            print(self._paint(line) if self._color else line, file=self._stream, flush=True)
