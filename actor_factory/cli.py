@@ -71,11 +71,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _model_id(value: str) -> str:
+    """A blank model would silently fall back to the default; refuse it (exit 2)."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must be a non-empty model ID")
+    return value.strip()
+
+
 def _add_model_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--model", help="default model for every role (default: the pinned one)")
+    parser.add_argument("--model", type=_model_id,
+                        help="default model for every role (default: the pinned one)")
     parser.add_argument("--effort", choices=config.EFFORT_LEVELS, help="default effort for every role")
     for role in config.AGENT_ROLES:
-        parser.add_argument(f"--{role}-model", metavar="MODEL", help=f"{role} only (default: --model)")
+        parser.add_argument(f"--{role}-model", metavar="MODEL", type=_model_id,
+                            help=f"{role} only (default: --model)")
         parser.add_argument(f"--{role}-effort", choices=config.EFFORT_LEVELS,
                             help=f"{role} only (default: --effort)")
 

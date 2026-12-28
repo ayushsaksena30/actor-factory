@@ -120,7 +120,24 @@ def test_holdout_text_is_never_saved_only_its_hash(lab, tmp_path) -> None:
     assert "add(20, 22)" not in lab.text()
 
 
-# --- 1 PATCH_CODE ------------------------------------------------------------------
+
+def test_runs_dir_masks_secrets_and_still_resumes(lab, tmp_path_factory, monkeypatch) -> None:
+    secret, token = "zz-live-secret-123456", "sk-ant-abcdefghijkl1234"
+    monkeypatch.setenv("DEMO_API_KEY", secret)
+    inputs = tmp_path_factory.mktemp("inputs")
+    (inputs / "settings.py").write_text(f'API_KEY = "{secret}"\nTOKEN = "{token}"\n')
+    task = replace(load_task(spec_inline=TASK.spec_text, inputs=[inputs], task_id="add"), config=ONE_ROUND)
+
+    def runs_text() -> str:
+        return "\n".join(p.read_text("utf-8") for p in lab.runs.rglob("*") if p.is_file())
+
+    lab.start(builder=[BAD + f"# {secret}\n"], task=task)
+    assert secret not in runs_text() and token not in runs_text()
+    assert "[redacted]" in (lab.dir / "workspace" / "settings.py").read_text()
+    assert "[redacted]" in load_state(lab.dir).task.context.files[0].content
+    report = lab.resume(C.PATCH_CODE, fake([build(GOOD)], [PASS]))
+    assert report.outcome is RunOutcome.VERIFIED and report.resumes == 1
+    assert secret not in runs_text() and token not in lab.text()
 
 
 def test_patch_code_grants_one_round_with_the_failure_and_the_note(lab) -> None:

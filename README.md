@@ -21,7 +21,7 @@ Actor Factory is a single-machine Python prototype for code repair and feature i
 | 1. Skeleton, schemas, input loading, sandbox | done |
 | 2. Actors, Supervisor, guardrails, routing | done |
 | 3. Holdout grader, HTML report, `run` / `resume`, always-on logging | done |
-| 4. Matched baseline and benchmark | baseline, `bench` runner and 19 tasks in place; full run pending |
+| 4. Matched baseline and benchmark | done: baseline, `bench` runner, 19 tasks; matched, stress and Fable-baseline runs completed (results stay local in git-ignored `reports/bench/`) |
 
 The test suite uses a fake LLM only: `uv run --extra dev pytest`.
 
@@ -77,11 +77,11 @@ Each task in `tasks/<task_id>/` has a `spec.md`, optional `interface.py` and `in
 
 ## Safety and isolation
 
-**The pytest sandbox is not a security boundary.** Generated code and generated tests run as your user, on your machine, with your network and filesystem access. The sandbox only gives each run a scratch copy of the workspace, a minimal environment (no API keys or `PYTEST_ADDOPTS`), plugin autoloading off and a hard timeout that kills the process group. Run it only on code and specs you trust, ideally in a throwaway VM or container; see [docs/ROADMAP.md](docs/ROADMAP.md) for planned container isolation.
+**The pytest sandbox is not a security boundary.** Generated code and generated tests run as your user, on your machine, with your network and filesystem access. The sandbox only gives each run a scratch copy of the workspace, a minimal environment (no API keys or `PYTEST_ADDOPTS`), plugin autoloading off and a hard timeout that kills the process group. Run it only on code and specs you trust, ideally in a throwaway VM or container. Container isolation is planned but not built.
 
 - Directory inputs skip likely secret files (`.env`, `*.env`, `*.pem`, `*.key`, `id_rsa*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `credentials.json`, `secrets.yaml`, `service-account*.json` and similar; see `actor_factory/inputs/ignore.py`). A file named explicitly with `--input` is always loaded.
 - Role calls run `claude -p` with no tools, no MCP servers and no saved session, so the models cannot touch your files directly; only the sandbox runs their code.
-- `runs/`, `logs/` and `reports/` are git-ignored. `logs/` and `report.html` redact secrets and holdout text, but `runs/<run_id>/payloads/`, `state.json` and `workspace/` keep full content, unredacted, because `resume` needs it. Don't share a `runs/` folder without reading it first.
+- `runs/`, `logs/` and `reports/` are git-ignored. `logs/` and `report.html` redact secrets and holdout text. `runs/<run_id>/` keeps full code because `resume` needs it, but secret environment values and token-shaped strings (`sk-ant-…`, `ghp_…`) are masked as `[redacted]` in `state.json`, `report.json`, `messages.jsonl`, `payloads/` and `workspace/`, and holdout text is never written there. A secret in some other shape is not caught, so still read a `runs/` folder before sharing it.
 
 ## Repository layout
 
@@ -102,3 +102,7 @@ actor_factory/
 tasks/               # 19 benchmark tasks
 tests/               # pytest suite (fake LLM only)
 ```
+
+## Design docs and license
+
+The HLD and LLD live outside this repository; `docs/lld.md` references in docstrings (and "LLD §…") point to that document. There is no `LICENSE` file yet, so no reuse terms are granted; add one before sharing the code outside INDX.

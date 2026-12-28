@@ -39,7 +39,7 @@ from actor_factory.schemas import (
     RunOutcome, RunReport, StagedWorkspace, TaskInput, TestRunResult, TestSuiteArtifact,
 )
 from actor_factory.supervisor.guards import GuardrailPolicy, ast_sha256
-from actor_factory.supervisor.log import MessageLog, Redactor, RunLogDir
+from actor_factory.supervisor.log import MessageLog, Redactor, RunLogDir, redacted_json
 from actor_factory.supervisor.routing import repair_or_stop
 
 __all__ = ["ROLE", "SYSTEM_PROMPT", "SingleAgentBaseline"]
@@ -108,7 +108,7 @@ class SingleAgentBaseline:
                            MessageLog(run_dir, mirror=logs), GuardrailPolicy(loop_cfg, clock=self._clock))
         report = run.execute()
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "report.json").write_text(report.to_json(indent=2), encoding="utf-8")
+        (run_dir / "report.json").write_text(redacted_json(report), encoding="utf-8")
         path = run_dir / "report.html"
         path.write_text(ReportExporter(redact).render_html(report, None), encoding="utf-8")
         self.last_report_path = path

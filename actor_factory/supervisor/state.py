@@ -6,7 +6,9 @@
     runs/<run_id>/workspace/   editable input files + last patch, read by WRITE_MANUAL_FIX
 
 The holdout tests are never written here, only their hash and, if known, the
-path they came from.
+path they came from. Secret environment values and token-shaped strings are
+masked in state.json and in workspace/ text files, so a resumed run sees
+`[redacted]` where a live secret was.
 """
 
 import hashlib
@@ -23,6 +25,7 @@ from actor_factory.schemas import (
     StagedWorkspace, StructuredSpec, TaskInput, TestSuiteArtifact, record,
 )
 from actor_factory.supervisor.guards import GuardrailPolicy
+from actor_factory.supervisor.log import Redactor, redacted_json
 
 __all__ = ["ResumeError", "RunState", "allowed_changes", "load_state", "manual_changes",
            "save_state", "save_workspace", "sha256_text", "workspace_hashes"]
@@ -66,7 +69,7 @@ def sha256_text(text: str) -> str:
 def save_state(run_dir: Path, state: RunState) -> None:
     """Replace state.json in one step, so a crash never leaves half a file."""
     tmp = run_dir / f"{STATE_FILE}.tmp"
-    tmp.write_text(state.to_json(indent=2), encoding="utf-8")
+    tmp.write_text(redacted_json(state), encoding="utf-8")
     os.replace(tmp, run_dir / STATE_FILE)
 
 
@@ -108,6 +111,7 @@ def save_workspace(run_dir: Path, task: TaskInput, patch: PatchArtifact | None,
             if patch is not None:
                 apply_patch(ws, replace(patch, changes=allowed_changes(patch, policy, ws)))
             shutil.copytree(ws.root, dest, ignore=shutil.ignore_patterns(WORKSPACE_MARKER))
+        _redact_tree(dest)
         return tuple(sorted(_hashes(dest).items()))
     except (OSError, WorkspaceError, shutil.Error):
         shutil.rmtree(dest, ignore_errors=True)
@@ -135,6 +139,21 @@ def manual_changes(run_dir: Path, state: RunState) -> tuple[FileChange, ...]:
     if not changes:
         raise ResumeError(f"nothing was edited in {root}")
     return tuple(changes)
+
+
+def _redact_tree(root: Path) -> None:
+    """Mask secrets in the UTF-8 text files of a freshly saved workspace."""
+    redact = Redactor()
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        clean = redact(text)
+        if clean != text:
+            path.write_bytes(clean.encode("utf-8"))
 
 
 def _edited(root: Path, state: RunState) -> bool:

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from actor_factory import config
+from actor_factory import cli, config
 from actor_factory.actors import ClaudeCodeCLIClient, FakeLLMClient
 from actor_factory.benchmark import BenchRun, summarize, write_results
 from actor_factory.cli import build_parser, config_from_args
@@ -105,6 +105,16 @@ def test_cli_flags_set_defaults_and_overrides(command) -> None:
 def test_cli_without_role_flags_keeps_every_role_on_the_defaults() -> None:
     cfg = config_from_args(build_parser().parse_args(["run", "--spec", "x"]))
     assert cfg == RunConfig()
+
+
+@pytest.mark.parametrize("argv", [["run", "--spec", "x", "--model", ""],
+                                  ["run", "--spec", "x", "--builder-model", "  "],
+                                  ["bench", "--model", ""]])
+def test_blank_model_ids_are_refused_before_any_call(argv) -> None:
+    with pytest.raises(SystemExit) as exc:       # argparse exits before any LLM client exists
+        cli.main(argv)
+    assert exc.value.code == 2
+    assert config_from_args(build_parser().parse_args(["run", "--spec", "x", "--model", " m "])).model_id == "m"
 
 
 def test_bench_baseline_mode_flags() -> None:

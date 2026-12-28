@@ -35,7 +35,7 @@ from actor_factory.schemas import (
 )
 from actor_factory.supervisor.collection import collection_workspace
 from actor_factory.supervisor.guards import GuardrailPolicy, ast_sha256
-from actor_factory.supervisor.log import MessageLog, Redactor, RunLogDir
+from actor_factory.supervisor.log import MessageLog, Redactor, RunLogDir, redacted_json
 from actor_factory.supervisor.routing import decide_next, repair_or_stop, set_aside_tests
 from actor_factory.supervisor.state import (
     ResumeError, RunState, allowed_changes, load_state, manual_changes, save_state,
@@ -179,7 +179,7 @@ class SupervisorController:
         run_dir = run.log.run_dir
         if state is not None and (run_dir / "report.json").is_file():
             os.replace(run_dir / "report.json", run_dir / f"report.attempt{state.resumes + 1}.json")
-        (run_dir / "report.json").write_text(report.to_json(indent=2), encoding="utf-8")
+        (run_dir / "report.json").write_text(redacted_json(report), encoding="utf-8")
         files = (workspace_hashes(run_dir) if keep_workspace else
                  save_workspace(run_dir, run.task, run.patch, run.policy, state))
         save_state(run_dir, run.state(report, files))

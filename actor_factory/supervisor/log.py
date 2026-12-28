@@ -18,19 +18,25 @@ per role tag, dim round dividers, and marked error and DONE lines. Colour is
 used only when the stream is a TTY, `NO_COLOR` is unset and `TERM` isn't
 `dumb`. The files never contain escape codes: they are always written plain,
 and escape sequences already present in summaries are stripped first.
+
+`runs/<run_id>/` is kept for resume, so it holds real code. Secret
+environment values and token-shaped strings are still masked there: in
+payloads and summaries here, and via `redact_json` in state.json and
+report.json (holdout text never reaches runs/ in the first place).
 """
 
 import json
 import os
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TextIO
 
 from actor_factory.schemas import MessageRecord, RoleSetting, RunReport
 
-__all__ = ["ROLES", "MessageLog", "Redactor", "RunLogDir", "stream_supports_color"]
+__all__ = ["ROLES", "MessageLog", "Redactor", "RunLogDir", "redact_json", "redacted_json",
+           "stream_supports_color"]
 
 ROLES = ("supervisor", "planner", "builder", "tester", "checker", "sandbox", "grader")
 TAG_WIDTH = 11
@@ -77,10 +83,15 @@ class MessageLog:
 
     Each record is on disk before `append` returns. Reopening a run directory
     continues its sequence. With a `mirror`, each record is also passed on.
+    Summaries and payloads are saved through `redact`; the default masks
+    secret environment values and token-shaped strings (no holdout lines:
+    that would replace whole payload strings, and runs/ never sees the holdout).
     """
 
-    def __init__(self, run_dir: Path, mirror: "RunLogDir | None" = None) -> None:
+    def __init__(self, run_dir: Path, mirror: "RunLogDir | None" = None,
+                 redact: Callable[[str], str] | None = None) -> None:
         self.run_dir = run_dir
+        self._redact = redact or Redactor()
         self.path = run_dir / "messages.jsonl"
         self.mirror = mirror
         (run_dir / "payloads").mkdir(parents=True, exist_ok=True)
@@ -104,7 +115,9 @@ class MessageLog:
         """
         seq = len(self._records) + 1
         ref = None
+        summary = self._redact(summary)
         if payload is not None:
+            payload = redact_json(payload, self._redact)
             ref = f"payloads/{seq:04d}_{kind}.json"
             (self.run_dir / ref).write_text(
                 json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -142,6 +155,25 @@ class Redactor:
         for value in self._secrets:
             text = text.replace(value, "[redacted]")
         return _SECRET_SHAPE.sub("[redacted]", text)
+
+
+def redact_json(value: Any, redact: Callable[[str], str]) -> Any:
+    """`value` (plain JSON types) with `redact` applied to every string in it.
+
+    Keys and structure are kept, so the result still loads as the same schema."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, Mapping):
+        return {k: redact_json(v, redact) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_json(v, redact) for v in value]
+    return value
+
+
+def redacted_json(record: Any) -> str:
+    """A schema record as indented JSON for runs/, with secrets masked."""
+    return json.dumps(redact_json(record.to_dict(), Redactor()), indent=2, ensure_ascii=False,
+                      allow_nan=False)
 
 
 class RunLogDir:
